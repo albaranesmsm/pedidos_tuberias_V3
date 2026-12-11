@@ -22,6 +22,20 @@
 //                          'entregado' o 'incidencia_correo'.
 //   GET  /api/almacen/pedidos          sus pedidos agrupados y su estado
 //   GET  /api/almacen/pedidos/:codigo  detalle con líneas de uno suyo
+//   POST /api/almacen/pedidos/:codigo/incidencias
+//                                      abre una incidencia sobre uno
+//                                      suyo { tipo, texto?,
+//                                      contacto_email,
+//                                      contacto_telefono }: tipo
+//                                      cerrado (retraso, sistema,
+//                                      cancelar, otras), texto solo
+//                                      en 'otras' (obligatorio, máx.
+//                                      50 caracteres; en el resto de
+//                                      tipos se rechaza si viene) y
+//                                      correo y teléfono de contacto
+//                                      obligatorios y validados.
+//                                      Se guarda y se avisa por correo
+//                                      al destinatario de incidencias.
 //
 // Integraciones (con token, sin sesión):
 //   POST /api/brevo/webhook     eventos de entrega/rebote de Brevo
@@ -41,6 +55,13 @@
 //   POST   /api/admin/almacen-password  cambia la contraseña común de almacenes
 //   GET    /api/admin/correo-destinatario   correo destino de los pedidos
 //   POST   /api/admin/correo-destinatario   lo cambia (configuracion.email_to)
+//   GET    /api/admin/correo-incidencias    correo destino de incidencias
+//   POST   /api/admin/correo-incidencias    lo cambia (configuracion
+//                                           .email_incidencias; vacío =
+//                                           usar el de pedidos)
+//   GET    /api/admin/incidencias           incidencias abiertas por
+//                                           los almacenes (últimas 200)
+//   POST   /api/admin/incidencias/:id/resolver  la marca resuelta
 //   GET    /api/admin/pedidos           (últimos 200, con estado visible)
 //   GET    /api/admin/salud             incidencias y pedidos sin confirmar
 //   POST   /api/admin/pedidos/:grupo/reenviar  reenvía el correo del pedido
@@ -98,7 +119,15 @@ import {
 import { publicPage, adminPage, setupPage } from "./pages.js";
 import { proveedorObFinales } from "./reglas.js";
 import { generarExcelPedido, nombreArchivoExcel } from "./excel.js";
-import { enviarCorreoPedido, EMAIL_TO_POR_DEFECTO } from "./correo.js";
+import {
+  enviarCorreoPedido,
+  enviarCorreoIncidencia,
+  EMAIL_TO_POR_DEFECTO,
+} from "./correo.js";
+import {
+  validarIncidencia,
+  etiquetaTipoIncidencia,
+} from "./incidencias.js";
 import { analizarCorreoRpa, filaRespuestaOk } from "./rpa-correo.js";
 import {
   prefijoCodigoPedido,
@@ -245,6 +274,7 @@ async function setConfiguracion(db, clave, valor) {
 }
 
 const CLAVE_EMAIL_TO = "email_to";
+const CLAVE_EMAIL_INCIDENCIAS = "email_incidencias";
 
 /**
  * Correo destino de los pedidos: manda el que un administrador haya
@@ -258,6 +288,21 @@ async function destinatarioPedidos(env) {
     return { email: String(env.EMAIL_TO).trim(), origen: "variable" };
   }
   return { email: EMAIL_TO_POR_DEFECTO, origen: "defecto" };
+}
+
+/**
+ * Correo destino de las incidencias que abren los almacenes: manda el
+ * que un administrador haya guardado desde el panel
+ * (configuracion.email_incidencias); si está vacío, se usa el
+ * destinatario de los pedidos (panel, variable EMAIL_TO o defecto).
+ */
+async function destinatarioIncidencias(env) {
+  const guardado = await getConfiguracion(env.DB, CLAVE_EMAIL_INCIDENCIAS);
+  if (guardado && guardado.trim()) {
+    return { email: guardado.trim(), configurado: guardado.trim(), origen: "panel" };
+  }
+  const pedidos = await destinatarioPedidos(env);
+  return { email: pedidos.email, configurado: "", origen: "pedidos" };
 }
 
 /**
@@ -767,17 +812,50 @@ async function handleCreateOrder(request, env) {
  * agrupados y con su estado visible, del más reciente al más antiguo.
  * Solo ve los suyos: el almacén sale de la sesión.
  */
+/** Incidencias abiertas de un almacén, contadas por código de pedido. */
+async function incidenciasAbiertasAlmacen(env, almacen) {
+  const { results } = await env.DB.prepare(
+    "SELECT * FROM incidencias WHERE almacen = ? AND estado = 'abierta' ORDER BY id DESC",
+  )
+    .bind(almacen)
+    .all();
+  const porCodigo = new Map();
+  for (const incidencia of results) {
+    porCodigo.set(
+      incidencia.codigo_pedido,
+      (porCodigo.get(incidencia.codigo_pedido) ?? 0) + 1,
+    );
+  }
+  return porCodigo;
+}
+
+function conIncidenciasAbiertas(pedido, porCodigo) {
+  const abiertas = pedido.codigo_pedido
+    ? (porCodigo.get(pedido.codigo_pedido) ?? 0)
+    : 0;
+  return {
+    ...pedido,
+    incidencias_abiertas: abiertas,
+    incidencia_abierta: abiertas > 0,
+  };
+}
+
 async function handleMisPedidos(request, env) {
   const almacen = await requireAlmacen(request, env);
   if (isResponse(almacen)) return almacen;
-  const { results } = await env.DB.prepare(
-    "SELECT * FROM pedidos WHERE almacen = ? ORDER BY id DESC LIMIT 1000",
-  )
-    .bind(almacen.codigo)
-    .all();
+  const [{ results }, abiertas] = await Promise.all([
+    env.DB.prepare(
+      "SELECT * FROM pedidos WHERE almacen = ? ORDER BY id DESC LIMIT 1000",
+    )
+      .bind(almacen.codigo)
+      .all(),
+    incidenciasAbiertasAlmacen(env, almacen.codigo),
+  ]);
   return json({
     almacen: { codigo: almacen.codigo, descripcion: almacen.descripcion },
-    pedidos: agruparPedidos(results).map(({ lineas, ...resumen }) => resumen),
+    pedidos: agruparPedidos(results).map(({ lineas, ...resumen }) =>
+      conIncidenciasAbiertas(resumen, abiertas),
+    ),
   });
 }
 
@@ -796,7 +874,143 @@ async function handleMiPedido(request, env, codigoRaw) {
     .bind(almacen.codigo, codigo)
     .all();
   if (!results.length) return erroresJson(["Pedido inexistente."], 404);
-  return json({ pedido: agruparPedidos(results)[0] });
+  const abiertas = await incidenciasAbiertasAlmacen(env, almacen.codigo);
+  return json({
+    pedido: conIncidenciasAbiertas(agruparPedidos(results)[0], abiertas),
+  });
+}
+
+/**
+ * POST /api/almacen/pedidos/:codigo/incidencias
+ * { tipo, texto?, contacto_email, contacto_telefono }
+ * El almacén abre una incidencia sobre uno de sus pedidos: tipo
+ * cerrado (retraso, sistema, cancelar, otras), texto solo en
+ * 'otras' (obligatorio, máximo 50 caracteres; en el resto de tipos
+ * se rechaza si viene) y correo y teléfono de contacto
+ * obligatorios y validados (el correo va como replyTo del aviso).
+ * La incidencia se guarda siempre y se avisa
+ * por correo (Brevo, sin adjunto) al destinatario de incidencias
+ * (configuracion.email_incidencias o, si está vacío, el de pedidos).
+ * Si el correo falla, la incidencia queda registrada igualmente y la
+ * respuesta lo dice sin detalles técnicos.
+ */
+async function handleCrearIncidencia(request, env, codigoRaw) {
+  const almacen = await requireAlmacen(request, env);
+  if (isResponse(almacen)) return almacen;
+  const body = await readJsonBody(request);
+  if (!body) return erroresJson(["Cuerpo JSON no válido."], 400);
+  const validada = validarIncidencia(body);
+  if (validada.errores) return erroresJson(validada.errores, 400);
+
+  const codigo = decodeURIComponent(codigoRaw).trim().toUpperCase();
+  const { results } = await env.DB.prepare(
+    "SELECT * FROM pedidos WHERE almacen = ? AND codigo_pedido = ? ORDER BY id",
+  )
+    .bind(almacen.codigo, codigo)
+    .all();
+  if (!results.length) return erroresJson(["Pedido inexistente."], 404);
+  const pedido = agruparPedidos(results)[0];
+  const tipoEtiqueta = etiquetaTipoIncidencia(validada.tipo);
+  const creadaAt = new Date().toISOString();
+
+  const insercion = await env.DB.prepare(
+    "INSERT INTO incidencias (codigo_pedido, grupo, almacen, tipo, texto, " +
+      "contacto_email, contacto_telefono, estado, created_at) " +
+      "VALUES (?, ?, ?, ?, ?, ?, ?, 'abierta', ?)",
+  )
+    .bind(
+      codigo,
+      pedido.grupo ?? null,
+      almacen.codigo,
+      validada.tipo,
+      validada.texto,
+      validada.contacto_email,
+      validada.contacto_telefono,
+      creadaAt,
+    )
+    .run();
+  const incidenciaId = insercion?.meta?.last_row_id ?? null;
+  await registrarEvento(env, {
+    codigo_pedido: codigo,
+    grupo: pedido.grupo ?? null,
+    tipo: "incidencia_usuario",
+    detalle:
+      `Incidencia abierta por el almacén ${almacen.codigo}: ${tipoEtiqueta}` +
+      (validada.texto ? ` — «${validada.texto}»` : "") +
+      ` (contacto ${validada.contacto_email}, ${validada.contacto_telefono})`,
+  });
+
+  let envio;
+  try {
+    const { email } = await destinatarioIncidencias(env);
+    envio = await enviarCorreoIncidencia(
+      env,
+      {
+        tipo_etiqueta: tipoEtiqueta,
+        texto: validada.texto,
+        contacto_email: validada.contacto_email,
+        contacto_telefono: validada.contacto_telefono,
+        created_at: creadaAt,
+      },
+      {
+        codigo_pedido: codigo,
+        almacen: almacen.codigo,
+        descripcion: almacen.descripcion,
+        fecha: pedido.fecha,
+        lineas: pedido.lineas,
+      },
+      email,
+    );
+  } catch (err) {
+    envio = {
+      enviado: false,
+      motivo: "error_interno",
+      detalle: String(err?.message ?? err).slice(0, 300),
+    };
+  }
+  if (incidenciaId) {
+    if (envio.enviado) {
+      await env.DB.prepare(
+        "UPDATE incidencias SET email_enviado_at = ?, email_error = NULL WHERE id = ?",
+      )
+        .bind(new Date().toISOString(), incidenciaId)
+        .run();
+    } else {
+      const motivo = envio.detalle
+        ? `${envio.motivo}: ${envio.detalle}`
+        : envio.motivo;
+      await env.DB.prepare(
+        "UPDATE incidencias SET email_error = ? WHERE id = ?",
+      )
+        .bind(String(motivo).slice(0, 500), incidenciaId)
+        .run();
+    }
+  }
+
+  return json(
+    {
+      ok: true,
+      incidencia: {
+        id: incidenciaId,
+        codigo_pedido: codigo,
+        grupo: pedido.grupo ?? null,
+        almacen: almacen.codigo,
+        tipo: validada.tipo,
+        tipo_etiqueta: tipoEtiqueta,
+        texto: validada.texto,
+        contacto_email: validada.contacto_email,
+        contacto_telefono: validada.contacto_telefono,
+        estado: "abierta",
+        created_at: creadaAt,
+      },
+      correo_enviado: envio.enviado,
+      mensaje: envio.enviado
+        ? "Incidencia registrada y aviso enviado por correo."
+        : "Incidencia registrada; el aviso por correo no pudo enviarse, " +
+          "el administrador la verá en el panel.",
+    },
+    201,
+  );
 }
 
 // ---------- Webhook de Brevo y confirmación del RPA ----------
@@ -1449,6 +1663,97 @@ async function handleSaveCorreoDestinatario(request, env) {
 }
 
 /**
+ * GET /api/admin/correo-incidencias — destino actual de los avisos de
+ * incidencia: el configurado en el panel (puede estar vacío) y el
+ * efectivo al que se enviaría ahora.
+ */
+async function handleGetCorreoIncidencias(env) {
+  const { email, configurado, origen } = await destinatarioIncidencias(env);
+  return json({ email_incidencias: configurado, email_efectivo: email, origen });
+}
+
+/**
+ * POST /api/admin/correo-incidencias { email_incidencias }
+ * Cambia el correo al que se avisa de las incidencias que abren los
+ * almacenes. Vacío = usar el destinatario de los pedidos.
+ */
+async function handleSaveCorreoIncidencias(request, env) {
+  const body = await readJsonBody(request);
+  if (!body) return erroresJson(["Cuerpo JSON no válido."], 400);
+  const crudo = String(body.email_incidencias ?? body.email ?? "").trim();
+  const email = crudo ? normalizeEmail(crudo) : "";
+  if (email && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+    return erroresJson(["Escribe un correo electrónico válido o déjalo vacío."], 400);
+  }
+  await setConfiguracion(env.DB, CLAVE_EMAIL_INCIDENCIAS, email);
+  const efectivo = await destinatarioIncidencias(env);
+  return json({
+    ok: true,
+    email_incidencias: email,
+    email_efectivo: efectivo.email,
+    origen: efectivo.origen,
+  });
+}
+
+function incidenciaConEtiqueta(incidencia) {
+  return {
+    ...incidencia,
+    tipo_etiqueta: etiquetaTipoIncidencia(incidencia.tipo),
+  };
+}
+
+/** GET /api/admin/incidencias — últimas 200, abiertas primero. */
+async function handleListIncidencias(env) {
+  const { results } = await env.DB.prepare(
+    "SELECT * FROM incidencias ORDER BY id DESC LIMIT ?",
+  )
+    .bind(200)
+    .all();
+  const ordenadas = [...results].sort((a, b) => {
+    if (a.estado !== b.estado) return a.estado === "abierta" ? -1 : 1;
+    return b.id - a.id;
+  });
+  return json({ incidencias: ordenadas.map(incidenciaConEtiqueta) });
+}
+
+/** POST /api/admin/incidencias/:id/resolver — la marca resuelta. */
+async function handleResolverIncidencia(env, idRaw) {
+  const id = Number(decodeURIComponent(idRaw));
+  if (!Number.isInteger(id) || id <= 0) {
+    return erroresJson(["Incidencia inexistente."], 404);
+  }
+  const incidencia = await env.DB.prepare(
+    "SELECT * FROM incidencias WHERE id = ?",
+  )
+    .bind(id)
+    .first();
+  if (!incidencia) return erroresJson(["Incidencia inexistente."], 404);
+  if (incidencia.estado !== "resuelta") {
+    const resueltaAt = new Date().toISOString();
+    await env.DB.prepare(
+      "UPDATE incidencias SET estado = 'resuelta', resuelta_at = ? WHERE id = ?",
+    )
+      .bind(resueltaAt, id)
+      .run();
+    incidencia.estado = "resuelta";
+    incidencia.resuelta_at = resueltaAt;
+    await registrarEvento(env, {
+      codigo_pedido: incidencia.codigo_pedido,
+      grupo: incidencia.grupo ?? null,
+      tipo: "incidencia_usuario_resuelta",
+      detalle:
+        `Incidencia «${etiquetaTipoIncidencia(incidencia.tipo)}» ` +
+        "marcada resuelta desde el panel.",
+    });
+  }
+  return json({
+    ok: true,
+    incidencia: incidenciaConEtiqueta(incidencia),
+    mensaje: "Incidencia marcada como resuelta.",
+  });
+}
+
+/**
  * Carga un pedido completo por su grupo, con la forma que necesitan el
  * Excel y el correo. Las líneas guardadas ya llevan el proveedor y el
  * OB finales, así que no se vuelven a aplicar las reglas.
@@ -1571,9 +1876,14 @@ const HORAS_SIN_CONFIRMACION = 48;
  * revisión diaria externa que avise si hay algo en estas listas.
  */
 async function handleSalud(env) {
-  const { results } = await env.DB.prepare(
-    "SELECT * FROM pedidos ORDER BY id DESC LIMIT 10000",
-  ).all();
+  const [{ results }, { results: incidencias }] = await Promise.all([
+    env.DB.prepare("SELECT * FROM pedidos ORDER BY id DESC LIMIT 10000").all(),
+    env.DB.prepare(
+      "SELECT * FROM incidencias WHERE estado = 'abierta' ORDER BY id DESC LIMIT ?",
+    )
+      .bind(200)
+      .all(),
+  ]);
   const pedidos = agruparPedidos(results);
   const limiteSinConfirmacion = Date.now() - HORAS_SIN_CONFIRMACION * 3600 * 1000;
   const resumenPedido = ({ lineas, ...resumen }) => resumen;
@@ -1590,19 +1900,27 @@ async function handleSalud(env) {
         p.email_enviado_at &&
         Date.parse(p.email_enviado_at) < limiteSinConfirmacion,
     ),
+    // Pedidos con alguna incidencia abierta por el almacén.
+    incidencias_abiertas: pedidos.filter((p) =>
+      incidencias.some((i) => i.codigo_pedido === p.codigo_pedido),
+    ),
   };
   return json({
     generado_at: new Date().toISOString(),
     horas_sin_confirmacion: HORAS_SIN_CONFIRMACION,
-    resumen: Object.fromEntries(
-      Object.entries(categorias).map(([clave, lista]) => [clave, lista.length]),
-    ),
+    resumen: {
+      ...Object.fromEntries(
+        Object.entries(categorias).map(([clave, lista]) => [clave, lista.length]),
+      ),
+      incidencias_abiertas: incidencias.length,
+    },
     pedidos: Object.fromEntries(
       Object.entries(categorias).map(([clave, lista]) => [
         clave,
         lista.slice(0, 100).map(resumenPedido),
       ]),
     ),
+    incidencias_abiertas: incidencias.map(incidenciaConEtiqueta),
   });
 }
 
@@ -1897,6 +2215,13 @@ export async function handleRequest(request, env) {
     if (method === "GET" && path === "/api/almacen/pedidos") {
       return handleMisPedidos(request, env);
     }
+    const incidenciaPedido = path.match(
+      /^\/api\/almacen\/pedidos\/([^/]+)\/incidencias$/,
+    );
+    if (method === "POST" && incidenciaPedido) {
+      if (!checkCsrf(request)) return erroresJson(["Petición no válida."], 403);
+      return handleCrearIncidencia(request, env, incidenciaPedido[1]);
+    }
     if (method === "GET" && path.startsWith("/api/almacen/pedidos/")) {
       return handleMiPedido(request, env, path.slice("/api/almacen/pedidos/".length));
     }
@@ -1963,6 +2288,21 @@ export async function handleRequest(request, env) {
       }
       if (method === "POST" && path === "/api/admin/correo-destinatario") {
         return handleSaveCorreoDestinatario(request, env);
+      }
+      if (method === "GET" && path === "/api/admin/correo-incidencias") {
+        return handleGetCorreoIncidencias(env);
+      }
+      if (method === "POST" && path === "/api/admin/correo-incidencias") {
+        return handleSaveCorreoIncidencias(request, env);
+      }
+      if (method === "GET" && path === "/api/admin/incidencias") {
+        return handleListIncidencias(env);
+      }
+      const resolverIncidencia = path.match(
+        /^\/api\/admin\/incidencias\/(\d+)\/resolver$/,
+      );
+      if (method === "POST" && resolverIncidencia) {
+        return handleResolverIncidencia(env, resolverIncidencia[1]);
       }
       if (method === "GET" && path === "/api/admin/pedidos") {
         const pedidos = await listPedidos(env.DB, 200);
