@@ -61,3 +61,24 @@ test("el panel permite cambiar la contraseña de almacenes y muestra el grupo", 
   assert.match(html, /<th>Pedido<\/th>/);
   assert.match(html, /p\.grupo/);
 });
+
+test("la página pública avisa de si el correo del pedido se envió", async () => {
+  const { publicPage } = await import("../src/pages.js");
+  const html = publicPage("PETICIÓN DE MATERIALES");
+  assert.match(html, /id="exito-correo"/);
+  assert.match(html, /datos\.mensaje/);
+});
+
+test("el panel reenvía y descarga el Excel por pedido y configura el destinatario", () => {
+  const html = adminPage("PETICIÓN DE MATERIALES");
+  assert.match(html, /Correo de pedidos/);
+  assert.match(html, /id="form-correo-destinatario"/);
+  assert.match(html, /\/api\/admin\/correo-destinatario/);
+  assert.match(html, /data-reenviar-pedido/);
+  assert.match(html, />Reenviar correo<\/button>/);
+  assert.match(html, />Descargar Excel<\/a>/);
+  assert.match(html, /\/excel">Descargar Excel/);
+  assert.match(html, /correo sin enviar/);
+  assert.match(html, /p\.email_error/);
+  assert.match(html, /p\.email_enviado_at/);
+});
