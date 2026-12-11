@@ -12,10 +12,23 @@
 //                          { lineas: [{ codigo, cantidad }, ...] }; el
 //                          almacén sale de la sesión, nunca del cuerpo.
 //                          Se acepta también el formato antiguo de una
-//                          línea { codigo_material, cantidad }. Al
-//                          registrarlo genera el Excel del pedido y lo
-//                          envía por correo (Brevo) si está configurado:
-//                          estado 'enviado' si sale, 'pendiente' si no.
+//                          línea { codigo_material, cantidad }. Cada
+//                          pedido recibe un código único legible
+//                          MSM-AAAAMMDD-AAAA-NNNN (trazabilidad en web,
+//                          correo y Excel). Al registrarlo genera el
+//                          Excel y lo envía por correo (Brevo) si está
+//                          configurado: 'enviado' si sale, 'pendiente'
+//                          si no; el webhook de Brevo lo pasa después a
+//                          'entregado' o 'incidencia_correo'.
+//   GET  /api/almacen/pedidos          sus pedidos agrupados y su estado
+//   GET  /api/almacen/pedidos/:codigo  detalle con líneas de uno suyo
+//
+// Integraciones (con token, sin sesión):
+//   POST /api/brevo/webhook     eventos de entrega/rebote de Brevo
+//                               (token BREVO_WEBHOOK_TOKEN)
+//   POST /api/rpa/confirmacion  respuesta del RPA { codigo_pedido,
+//                               resultado: 'ok'|'incidencia', detalle? }
+//                               (token RPA_WEBHOOK_TOKEN en X-RPA-Token)
 //
 // Administradores (sesión + fila en la tabla admins):
 //   GET    /admin
@@ -28,9 +41,12 @@
 //   POST   /api/admin/almacen-password  cambia la contraseña común de almacenes
 //   GET    /api/admin/correo-destinatario   correo destino de los pedidos
 //   POST   /api/admin/correo-destinatario   lo cambia (configuracion.email_to)
-//   GET    /api/admin/pedidos           (últimos 200)
+//   GET    /api/admin/pedidos           (últimos 200, con estado visible)
+//   GET    /api/admin/salud             incidencias y pedidos sin confirmar
 //   POST   /api/admin/pedidos/:grupo/reenviar  reenvía el correo del pedido
 //   GET    /api/admin/pedidos/:grupo/excel     descarga el Excel del pedido
+//   POST   /api/admin/pedidos/:grupo/rpa       marca a mano la respuesta
+//                                              del RPA { resultado, detalle? }
 //   GET    /api/admin/orders.csv        GET  /api/admin/materials.csv
 //   GET    /api/admin/admins            POST /api/admin/admins   (solo superadmin)
 //   POST   /api/admin/admins/:email/invite  enlace de activación (solo superadmin)
@@ -75,6 +91,15 @@ import { publicPage, adminPage, setupPage } from "./pages.js";
 import { proveedorObFinales } from "./reglas.js";
 import { generarExcelPedido, nombreArchivoExcel } from "./excel.js";
 import { enviarCorreoPedido, EMAIL_TO_POR_DEFECTO } from "./correo.js";
+import {
+  prefijoCodigoPedido,
+  formatearCodigoPedido,
+  secuenciaDeCodigo,
+  estadoVisible,
+  estadoVisibleDetalle,
+  agruparPedidos,
+  registrarEvento,
+} from "./trazabilidad.js";
 
 const SECURITY_HEADERS = {
   "X-Content-Type-Options": "nosniff",
@@ -227,14 +252,54 @@ async function destinatarioPedidos(env) {
 }
 
 /**
- * Genera el Excel de un pedido ya registrado y lo envía por correo.
- * Actualiza las líneas del grupo: 'enviado' + email_enviado_at si Brevo
- * lo acepta; 'pendiente' + email_error con el motivo si no. Nunca
- * lanza: el pedido ya está registrado pase lo que pase con el correo.
- * pedido: { grupo, almacen, descripcion, fecha, lineas } con
- * proveedor/OB finales en cada línea.
+ * Genera y reserva el código único del pedido
+ * (MSM-AAAAMMDD-AAAA-NNNN, día en Europe/Madrid y secuencia diaria por
+ * almacén). La reserva se hace insertando en pedido_codigos, cuya
+ * clave primaria es el código: si dos pedidos entran a la vez y
+ * colisionan, se reintenta con el siguiente número.
  */
-async function enviarPedidoPorCorreo(env, pedido) {
+async function generarCodigoPedido(env, almacen, grupo) {
+  const prefijo = prefijoCodigoPedido(almacen);
+  const { results } = await env.DB.prepare(
+    "SELECT codigo_pedido FROM pedido_codigos WHERE codigo_pedido LIKE ?",
+  )
+    .bind(`${prefijo}%`)
+    .all();
+  let secuencia =
+    results.reduce(
+      (max, r) => Math.max(max, secuenciaDeCodigo(r.codigo_pedido, prefijo) ?? 0),
+      0,
+    ) + 1;
+  for (let intento = 0; intento < 50; intento++) {
+    const codigo = formatearCodigoPedido(prefijo, secuencia);
+    try {
+      await env.DB.prepare(
+        "INSERT INTO pedido_codigos (codigo_pedido, grupo, almacen, created_at) " +
+          "VALUES (?, ?, ?, ?)",
+      )
+        .bind(codigo, grupo, almacen, new Date().toISOString())
+        .run();
+      return codigo;
+    } catch (err) {
+      // Colisión con otro pedido simultáneo: siguiente número.
+      if (!/unique|constraint/i.test(String(err?.message ?? err))) throw err;
+      secuencia++;
+    }
+  }
+  throw new Error("No se ha podido generar el código de pedido.");
+}
+
+/**
+ * Genera el Excel de un pedido ya registrado y lo envía por correo.
+ * Actualiza las líneas del grupo: 'enviado' + email_enviado_at +
+ * email_message_id de Brevo si lo acepta (el webhook lo pasará luego a
+ * 'entregado' o 'incidencia_correo'); 'pendiente' + email_error con el
+ * motivo si no. Cada intento queda en pedido_eventos. Nunca lanza: el
+ * pedido ya está registrado pase lo que pase con el correo.
+ * pedido: { grupo, codigo_pedido, almacen, descripcion, fecha, lineas }
+ * con proveedor/OB finales en cada línea.
+ */
+async function enviarPedidoPorCorreo(env, pedido, { reenviado = false } = {}) {
   let resultado;
   try {
     const excel = generarExcelPedido(pedido, { password: env.EXCEL_PASSWORD });
@@ -243,7 +308,7 @@ async function enviarPedidoPorCorreo(env, pedido) {
       env,
       { ...pedido, destinatario: email },
       excel,
-      nombreArchivoExcel(pedido.almacen, pedido.fecha),
+      nombreArchivoExcel(pedido.almacen, pedido.fecha, pedido.codigo_pedido),
     );
   } catch (err) {
     resultado = {
@@ -252,22 +317,40 @@ async function enviarPedidoPorCorreo(env, pedido) {
       detalle: String(err?.message ?? err).slice(0, 300),
     };
   }
+  const evento = {
+    codigo_pedido: pedido.codigo_pedido ?? null,
+    grupo: pedido.grupo,
+  };
   if (resultado.enviado) {
     await env.DB.prepare(
       "UPDATE pedidos SET estado = 'enviado', email_enviado_at = ?, " +
-        "email_error = NULL WHERE grupo = ?",
+        "email_error = NULL, email_message_id = ?, " +
+        "email_entregado_at = NULL WHERE grupo = ?",
     )
-      .bind(new Date().toISOString(), pedido.grupo)
+      .bind(new Date().toISOString(), resultado.messageId ?? null, pedido.grupo)
       .run();
+    await registrarEvento(env, {
+      ...evento,
+      tipo: reenviado ? "reenviado" : "correo_enviado",
+      detalle:
+        `Correo ${reenviado ? "reenviado" : "enviado"} a ${resultado.destinatario}` +
+        (resultado.messageId ? ` (message-id ${resultado.messageId})` : ""),
+    });
   } else {
     const motivo = resultado.detalle
       ? `${resultado.motivo}: ${resultado.detalle}`
       : resultado.motivo;
     await env.DB.prepare(
-      "UPDATE pedidos SET estado = 'pendiente', email_error = ? WHERE grupo = ?",
+      "UPDATE pedidos SET estado = 'pendiente', email_error = ?, " +
+        "email_message_id = NULL, email_entregado_at = NULL WHERE grupo = ?",
     )
       .bind(motivo.slice(0, 500), pedido.grupo)
       .run();
+    await registrarEvento(env, {
+      ...evento,
+      tipo: "correo_error",
+      detalle: `${reenviado ? "Reenvío fallido" : "Envío fallido"}: ${motivo}`,
+    });
   }
   return resultado;
 }
@@ -585,6 +668,10 @@ async function handleCreateOrder(request, env) {
 
   const fecha = new Date().toISOString().replace(/\.\d{3}Z$/, "+00:00");
   const grupo = crypto.randomUUID();
+  // Código único legible del pedido (trazabilidad en web, correo y
+  // Excel). Se reserva antes de insertar las líneas; si algo fallara
+  // después, quedaría un hueco en la secuencia, sin mayor problema.
+  const codigoPedido = await generarCodigoPedido(env, almacen.codigo, grupo);
   // Proveedor y OB finales según el almacén (reglas del antiguo
   // app.py): son los que se guardan y los que salen en el Excel.
   const lineasFinales = lineas.map(({ material, cantidad }) => {
@@ -599,8 +686,8 @@ async function handleCreateOrder(request, env) {
   });
   const statements = lineasFinales.map((linea) =>
     env.DB.prepare(
-      "INSERT INTO pedidos (fecha, almacen, codigo_material, descripcion, proveedor, ob_value, cantidad, grupo) " +
-        "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+      "INSERT INTO pedidos (fecha, almacen, codigo_material, descripcion, proveedor, ob_value, cantidad, grupo, codigo_pedido) " +
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
     ).bind(
       fecha,
       almacen.codigo,
@@ -610,9 +697,19 @@ async function handleCreateOrder(request, env) {
       linea.ob,
       linea.cantidad,
       grupo,
+      codigoPedido,
     ),
   );
   const resultados = await env.DB.batch(statements);
+  await registrarEvento(env, {
+    codigo_pedido: codigoPedido,
+    grupo,
+    tipo: "creado",
+    detalle:
+      `Pedido creado por el almacén ${almacen.codigo} con ` +
+      `${lineasFinales.length} línea(s) y ` +
+      `${lineasFinales.reduce((t, l) => t + l.cantidad, 0)} unidades.`,
+  });
 
   // Con el pedido ya registrado (estado 'pendiente'), se genera el
   // Excel y se intenta enviar por correo. Si sale, queda 'enviado';
@@ -621,24 +718,31 @@ async function handleCreateOrder(request, env) {
   // detalles técnicos.
   const envio = await enviarPedidoPorCorreo(env, {
     grupo,
+    codigo_pedido: codigoPedido,
     almacen: almacen.codigo,
     descripcion: almacen.descripcion,
     fecha,
     lineas: lineasFinales,
   });
 
+  const estado = envio.enviado ? "enviado" : "pendiente";
+  const visible = estadoVisibleDetalle({ estado });
   return json(
     {
       ok: true,
       grupo,
+      codigo_pedido: codigoPedido,
       almacen: almacen.codigo,
       descripcion: almacen.descripcion,
       total_lineas: lineasFinales.length,
-      estado: envio.enviado ? "enviado" : "pendiente",
+      estado,
+      estado_visible: visible.clave,
+      estado_etiqueta: visible.etiqueta,
+      estado_descripcion: visible.descripcion,
       correo_enviado: envio.enviado,
       mensaje: envio.enviado
-        ? "Pedido registrado y enviado por correo con el Excel adjunto."
-        : "Pedido registrado. El envío por correo queda pendiente; " +
+        ? `Pedido ${codigoPedido} registrado y enviado por correo con el Excel adjunto.`
+        : `Pedido ${codigoPedido} registrado. El envío por correo queda pendiente; ` +
           "un administrador podrá reenviarlo desde el panel.",
       lineas: lineasFinales.map((linea, i) => ({
         id: resultados[i]?.meta?.last_row_id ?? null,
@@ -647,6 +751,268 @@ async function handleCreateOrder(request, env) {
     },
     201,
   );
+}
+
+/**
+ * GET /api/almacen/pedidos — pedidos del almacén de la sesión,
+ * agrupados y con su estado visible, del más reciente al más antiguo.
+ * Solo ve los suyos: el almacén sale de la sesión.
+ */
+async function handleMisPedidos(request, env) {
+  const almacen = await requireAlmacen(request, env);
+  if (isResponse(almacen)) return almacen;
+  const { results } = await env.DB.prepare(
+    "SELECT * FROM pedidos WHERE almacen = ? ORDER BY id DESC LIMIT 1000",
+  )
+    .bind(almacen.codigo)
+    .all();
+  return json({
+    almacen: { codigo: almacen.codigo, descripcion: almacen.descripcion },
+    pedidos: agruparPedidos(results).map(({ lineas, ...resumen }) => resumen),
+  });
+}
+
+/**
+ * GET /api/almacen/pedidos/:codigo — detalle con líneas de un pedido
+ * del almacén de la sesión, localizado por su código MSM-... Si el
+ * código es de otro almacén responde 404, igual que si no existiera.
+ */
+async function handleMiPedido(request, env, codigoRaw) {
+  const almacen = await requireAlmacen(request, env);
+  if (isResponse(almacen)) return almacen;
+  const codigo = decodeURIComponent(codigoRaw).trim().toUpperCase();
+  const { results } = await env.DB.prepare(
+    "SELECT * FROM pedidos WHERE almacen = ? AND codigo_pedido = ? ORDER BY id",
+  )
+    .bind(almacen.codigo, codigo)
+    .all();
+  if (!results.length) return erroresJson(["Pedido inexistente."], 404);
+  return json({ pedido: agruparPedidos(results)[0] });
+}
+
+// ---------- Webhook de Brevo y confirmación del RPA ----------
+
+/**
+ * Comprueba el token de una integración (webhook Brevo / RPA) en las
+ * cabeceras indicadas, como Bearer o en ?token=. Devuelve una Response
+ * de error (503 si no está configurado, 401 si no coincide) o null si
+ * el token es válido.
+ */
+async function checkTokenIntegracion(request, url, env, variable, cabeceras) {
+  const esperado = String(env[variable] ?? "").trim();
+  if (!esperado) {
+    return erroresJson(
+      [`Integración no configurada: falta ${variable} en el Worker.`],
+      503,
+    );
+  }
+  let recibido = "";
+  for (const cabecera of cabeceras) {
+    recibido = request.headers.get(cabecera) || "";
+    if (recibido) break;
+  }
+  if (!recibido) {
+    const auth = request.headers.get("Authorization") || "";
+    if (auth.toLowerCase().startsWith("bearer ")) recibido = auth.slice(7);
+  }
+  if (!recibido) recibido = url.searchParams.get("token") || "";
+  if (!(await timingSafeEqualText(recibido.trim(), esperado))) {
+    return erroresJson(["Token no válido."], 401);
+  }
+  return null;
+}
+
+/** Fecha ISO de un evento de Brevo (ts_event en segundos o date). */
+function fechaEventoBrevo(evento) {
+  const ts = Number(evento?.ts_event ?? evento?.ts ?? evento?.timestamp);
+  if (Number.isFinite(ts) && ts > 0) {
+    return new Date(ts < 1e12 ? ts * 1000 : ts).toISOString();
+  }
+  const fecha = Date.parse(evento?.date ?? "");
+  return Number.isFinite(fecha) ? new Date(fecha).toISOString() : new Date().toISOString();
+}
+
+const EVENTOS_BREVO_ENTREGA = new Set(["delivered"]);
+const EVENTOS_BREVO_REBOTE = new Set([
+  "hard_bounce",
+  "soft_bounce",
+  "blocked",
+  "spam",
+  "invalid_email",
+  "error",
+]);
+
+/**
+ * Procesa un evento transaccional de Brevo: localiza el pedido por el
+ * message-id que se guardó al enviar y actualiza su estado
+ * ('entregado' o 'incidencia_correo') y la auditoría. Si no se
+ * encuentra el pedido, el evento queda registrado como huérfano.
+ */
+async function procesarEventoBrevo(env, evento) {
+  const tipo = String(evento?.event ?? evento?.evento ?? "").trim().toLowerCase();
+  const messageId = String(
+    evento?.["message-id"] ??
+      evento?.messageId ??
+      evento?.message_id ??
+      evento?.MessageId ??
+      evento?.msg_id ??
+      "",
+  ).trim();
+  if (!EVENTOS_BREVO_ENTREGA.has(tipo) && !EVENTOS_BREVO_REBOTE.has(tipo)) {
+    return { evento: tipo || null, procesado: false, motivo: "evento_ignorado" };
+  }
+  const esEntrega = EVENTOS_BREVO_ENTREGA.has(tipo);
+  const tipoEvento = esEntrega ? "correo_entregado" : "correo_rebotado";
+  const motivoBrevo = String(evento?.reason ?? evento?.motivo ?? "").trim();
+
+  // Brevo puede mandar el message-id con o sin <...>: se buscan ambas
+  // formas contra el que se guardó al enviar.
+  const sinAngulos = messageId.replace(/^<|>$/g, "");
+  const variantes = [...new Set([messageId, sinAngulos, `<${sinAngulos}>`].filter(Boolean))];
+  let filas = [];
+  if (variantes.length) {
+    const { results } = await env.DB.prepare(
+      "SELECT * FROM pedidos WHERE email_message_id IN (?, ?, ?) ORDER BY id",
+    )
+      .bind(variantes[0], variantes[1] ?? variantes[0], variantes[2] ?? variantes[0])
+      .all();
+    filas = results;
+  }
+  if (!filas.length) {
+    await registrarEvento(env, {
+      codigo_pedido: null,
+      grupo: null,
+      tipo: tipoEvento,
+      detalle:
+        `Evento Brevo «${tipo}» sin pedido asociado` +
+        (messageId ? ` (message-id ${messageId})` : "") +
+        (motivoBrevo ? `: ${motivoBrevo}` : ""),
+    });
+    return { evento: tipo, procesado: true, asociado: false };
+  }
+
+  const primera = filas[0];
+  const cuando = fechaEventoBrevo(evento);
+  if (esEntrega) {
+    await env.DB.prepare(
+      "UPDATE pedidos SET estado = 'entregado', email_entregado_at = ?, " +
+        "email_error = NULL WHERE grupo = ?",
+    )
+      .bind(cuando, primera.grupo)
+      .run();
+  } else {
+    const motivo = `rebote: ${tipo}${motivoBrevo ? ` - ${motivoBrevo}` : ""}`;
+    await env.DB.prepare(
+      "UPDATE pedidos SET estado = 'incidencia_correo', email_error = ? WHERE grupo = ?",
+    )
+      .bind(motivo.slice(0, 500), primera.grupo)
+      .run();
+  }
+  await registrarEvento(env, {
+    codigo_pedido: primera.codigo_pedido ?? null,
+    grupo: primera.grupo,
+    tipo: tipoEvento,
+    detalle:
+      `Evento Brevo «${tipo}»` +
+      (motivoBrevo ? `: ${motivoBrevo}` : "") +
+      (messageId ? ` (message-id ${messageId})` : ""),
+  });
+  return {
+    evento: tipo,
+    procesado: true,
+    asociado: true,
+    codigo_pedido: primera.codigo_pedido ?? null,
+    estado_visible: esEntrega ? "entregado" : "incidencia_correo",
+  };
+}
+
+/**
+ * POST /api/brevo/webhook — eventos transaccionales de Brevo
+ * (delivered, hard_bounce, soft_bounce, blocked, spam, invalid_email,
+ * error). Protegido con BREVO_WEBHOOK_TOKEN (cabecera X-Brevo-Token,
+ * Bearer o ?token=, según se configure la URL en Brevo). Con el token
+ * válido responde 200 aunque el pedido no se encuentre, para que
+ * Brevo no reintente el aviso.
+ */
+async function handleBrevoWebhook(request, env, url) {
+  const errorToken = await checkTokenIntegracion(
+    request, url, env, "BREVO_WEBHOOK_TOKEN", ["X-Brevo-Token"],
+  );
+  if (errorToken) return errorToken;
+  const body = await readJsonBody(request);
+  if (!body) return erroresJson(["Cuerpo JSON no válido."], 400);
+  const eventos = Array.isArray(body) ? body : [body];
+  const resultados = [];
+  for (const evento of eventos) {
+    resultados.push(await procesarEventoBrevo(env, evento));
+  }
+  return json({ ok: true, resultados });
+}
+
+/**
+ * Aplica la respuesta del RPA a un pedido (por grupo): marca
+ * rpa_estado/rpa_detalle/rpa_at en todas sus líneas y lo audita.
+ * resultado: 'ok' -> confirmado; 'incidencia' -> incidencia.
+ */
+async function aplicarRespuestaRpa(env, pedido, resultado, detalle, origen) {
+  const rpaEstado = resultado === "ok" ? "confirmado" : "incidencia";
+  const ahora = new Date().toISOString();
+  await env.DB.prepare(
+    "UPDATE pedidos SET rpa_estado = ?, rpa_detalle = ?, rpa_at = ? WHERE grupo = ?",
+  )
+    .bind(rpaEstado, detalle ? String(detalle).slice(0, 1000) : null, ahora, pedido.grupo)
+    .run();
+  await registrarEvento(env, {
+    codigo_pedido: pedido.codigo_pedido ?? null,
+    grupo: pedido.grupo,
+    tipo: rpaEstado === "confirmado" ? "rpa_confirmado" : "rpa_incidencia",
+    detalle:
+      `Respuesta RPA registrada (${origen}): ` +
+      (rpaEstado === "confirmado" ? "orden ejecutada correctamente" : "incidencia") +
+      (detalle ? `. ${detalle}` : ""),
+  });
+  return {
+    rpa_estado: rpaEstado,
+    rpa_detalle: detalle || null,
+    rpa_at: ahora,
+    estado_visible: estadoVisible({ ...pedido, rpa_estado: rpaEstado }),
+  };
+}
+
+/**
+ * POST /api/rpa/confirmacion { codigo_pedido, resultado, detalle? }
+ * Punto de integración para cuando el RPA (o un sistema intermedio
+ * que lea su correo de confirmación) pueda avisar por HTTP. Protegido
+ * con RPA_WEBHOOK_TOKEN en la cabecera X-RPA-Token.
+ */
+async function handleRpaConfirmacion(request, env, url) {
+  const errorToken = await checkTokenIntegracion(
+    request, url, env, "RPA_WEBHOOK_TOKEN", ["X-RPA-Token"],
+  );
+  if (errorToken) return errorToken;
+  const body = await readJsonBody(request);
+  if (!body) return erroresJson(["Cuerpo JSON no válido."], 400);
+  const codigo = String(body.codigo_pedido ?? "").trim().toUpperCase();
+  const resultado = String(body.resultado ?? "").trim().toLowerCase();
+  if (!codigo) return erroresJson(["Falta el código de pedido."], 400);
+  if (resultado !== "ok" && resultado !== "incidencia") {
+    return erroresJson(["El resultado debe ser 'ok' o 'incidencia'."], 400);
+  }
+  const { results } = await env.DB.prepare(
+    "SELECT * FROM pedidos WHERE codigo_pedido = ? ORDER BY id",
+  )
+    .bind(codigo)
+    .all();
+  if (!results.length) return erroresJson(["Pedido inexistente."], 404);
+  const primera = results[0];
+  const aplicado = await aplicarRespuestaRpa(
+    env,
+    primera,
+    resultado,
+    String(body.detalle ?? "").trim(),
+    "webhook RPA",
+  );
+  return json({ ok: true, codigo_pedido: codigo, ...aplicado });
 }
 
 // ---------- Manejadores de administración ----------
@@ -839,6 +1205,9 @@ async function cargarPedidoGrupo(env, grupo) {
     .first();
   return {
     grupo,
+    codigo_pedido: primera.codigo_pedido ?? null,
+    estado: primera.estado,
+    rpa_estado: primera.rpa_estado ?? null,
     almacen: primera.almacen,
     descripcion: almacen ? almacen.descripcion : "",
     fecha: primera.fecha,
@@ -856,11 +1225,17 @@ async function cargarPedidoGrupo(env, grupo) {
 async function handleReenviarPedido(env, grupoRaw) {
   const pedido = await cargarPedidoGrupo(env, decodeURIComponent(grupoRaw));
   if (!pedido) return erroresJson(["Pedido inexistente."], 404);
-  const envio = await enviarPedidoPorCorreo(env, pedido);
+  const envio = await enviarPedidoPorCorreo(env, pedido, { reenviado: true });
   return json({
     ok: envio.enviado,
     grupo: pedido.grupo,
+    codigo_pedido: pedido.codigo_pedido,
     estado: envio.enviado ? "enviado" : "pendiente",
+    estado_visible: estadoVisible({
+      ...pedido,
+      estado: envio.enviado ? "enviado" : "pendiente",
+      email_entregado_at: null,
+    }),
     correo_enviado: envio.enviado,
     mensaje: envio.enviado
       ? `Correo del pedido enviado a ${envio.destinatario}.`
@@ -884,9 +1259,87 @@ async function handleDescargarExcelPedido(env, grupoRaw) {
       "Content-Type":
         "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
       "Content-Disposition":
-        `attachment; filename="${nombreArchivoExcel(pedido.almacen, pedido.fecha)}"`,
+        `attachment; filename="${nombreArchivoExcel(pedido.almacen, pedido.fecha, pedido.codigo_pedido)}"`,
       "Cache-Control": "no-store",
     },
+  });
+}
+
+/**
+ * POST /api/admin/pedidos/:grupo/rpa { resultado, detalle? }
+ * Registro manual de la respuesta del RPA desde el panel, mientras no
+ * haya integración automática con la bandeja de confirmaciones.
+ */
+async function handleMarcarRpaPedido(request, env, grupoRaw) {
+  const body = await readJsonBody(request);
+  if (!body) return erroresJson(["Cuerpo JSON no válido."], 400);
+  const resultado = String(body.resultado ?? "").trim().toLowerCase();
+  if (resultado !== "ok" && resultado !== "incidencia") {
+    return erroresJson(["El resultado debe ser 'ok' o 'incidencia'."], 400);
+  }
+  const pedido = await cargarPedidoGrupo(env, decodeURIComponent(grupoRaw));
+  if (!pedido) return erroresJson(["Pedido inexistente."], 404);
+  const aplicado = await aplicarRespuestaRpa(
+    env,
+    pedido,
+    resultado,
+    String(body.detalle ?? "").trim(),
+    "panel admin",
+  );
+  return json({
+    ok: true,
+    grupo: pedido.grupo,
+    codigo_pedido: pedido.codigo_pedido,
+    ...aplicado,
+    mensaje:
+      resultado === "ok"
+        ? `Pedido ${pedido.codigo_pedido ?? ""} marcado como confirmado por el RPA.`
+        : `Pedido ${pedido.codigo_pedido ?? ""} marcado con incidencia del RPA.`,
+  });
+}
+
+const HORAS_SIN_CONFIRMACION = 48;
+
+/**
+ * GET /api/admin/salud — resumen de incidencias para detectar
+ * problemas sin revisar pedido a pedido: pendientes sin enviar, con
+ * error de correo, rebotados, incidencias del RPA y enviados sin
+ * confirmación del RPA de más de 48 horas. Pensado también para una
+ * revisión diaria externa que avise si hay algo en estas listas.
+ */
+async function handleSalud(env) {
+  const { results } = await env.DB.prepare(
+    "SELECT * FROM pedidos ORDER BY id DESC LIMIT 10000",
+  ).all();
+  const pedidos = agruparPedidos(results);
+  const limiteSinConfirmacion = Date.now() - HORAS_SIN_CONFIRMACION * 3600 * 1000;
+  const resumenPedido = ({ lineas, ...resumen }) => resumen;
+  const categorias = {
+    pendientes_sin_enviar: pedidos.filter((p) => p.estado_visible === "pendiente"),
+    con_error_correo: pedidos.filter(
+      (p) => p.estado_visible === "pendiente" && p.email_error,
+    ),
+    rebotados: pedidos.filter((p) => p.estado_visible === "incidencia_correo"),
+    incidencias_rpa: pedidos.filter((p) => p.estado_visible === "incidencia_rpa"),
+    sin_confirmacion_48h: pedidos.filter(
+      (p) =>
+        (p.estado_visible === "enviado" || p.estado_visible === "entregado") &&
+        p.email_enviado_at &&
+        Date.parse(p.email_enviado_at) < limiteSinConfirmacion,
+    ),
+  };
+  return json({
+    generado_at: new Date().toISOString(),
+    horas_sin_confirmacion: HORAS_SIN_CONFIRMACION,
+    resumen: Object.fromEntries(
+      Object.entries(categorias).map(([clave, lista]) => [clave, lista.length]),
+    ),
+    pedidos: Object.fromEntries(
+      Object.entries(categorias).map(([clave, lista]) => [
+        clave,
+        lista.slice(0, 100).map(resumenPedido),
+      ]),
+    ),
   });
 }
 
@@ -1178,10 +1631,25 @@ export async function handleRequest(request, env) {
     if (method === "GET" && path === "/api/almacen/sesion") {
       return handleAlmacenSesion(request, env);
     }
+    if (method === "GET" && path === "/api/almacen/pedidos") {
+      return handleMisPedidos(request, env);
+    }
+    if (method === "GET" && path.startsWith("/api/almacen/pedidos/")) {
+      return handleMiPedido(request, env, path.slice("/api/almacen/pedidos/".length));
+    }
     if (method === "GET" && path === "/api/catalog") return handleCatalog(request, env);
     if (method === "POST" && path === "/api/orders") {
       if (!checkCsrf(request)) return erroresJson(["Petición no válida."], 403);
       return handleCreateOrder(request, env);
+    }
+
+    // Integraciones con token (sin sesión ni CSRF: no vienen de un
+    // navegador, vienen de Brevo o del RPA/sistema intermedio).
+    if (method === "POST" && path === "/api/brevo/webhook") {
+      return handleBrevoWebhook(request, env, url);
+    }
+    if (method === "POST" && path === "/api/rpa/confirmacion") {
+      return handleRpaConfirmacion(request, env, url);
     }
 
     // API de administración
@@ -1234,10 +1702,25 @@ export async function handleRequest(request, env) {
         return handleSaveCorreoDestinatario(request, env);
       }
       if (method === "GET" && path === "/api/admin/pedidos") {
-        return json({ pedidos: await listPedidos(env.DB, 200) });
+        const pedidos = await listPedidos(env.DB, 200);
+        return json({
+          pedidos: pedidos.map((p) => {
+            const visible = estadoVisibleDetalle(p);
+            return {
+              ...p,
+              estado_visible: visible.clave,
+              estado_etiqueta: visible.etiqueta,
+              estado_color: visible.color,
+              estado_descripcion: visible.descripcion,
+            };
+          }),
+        });
+      }
+      if (method === "GET" && path === "/api/admin/salud") {
+        return handleSalud(env);
       }
       const pedidoGrupo = path.match(
-        /^\/api\/admin\/pedidos\/([^/]+)\/(reenviar|excel)$/,
+        /^\/api\/admin\/pedidos\/([^/]+)\/(reenviar|excel|rpa)$/,
       );
       if (pedidoGrupo && method === "POST" && pedidoGrupo[2] === "reenviar") {
         return handleReenviarPedido(env, pedidoGrupo[1]);
@@ -1245,13 +1728,18 @@ export async function handleRequest(request, env) {
       if (pedidoGrupo && method === "GET" && pedidoGrupo[2] === "excel") {
         return handleDescargarExcelPedido(env, pedidoGrupo[1]);
       }
+      if (pedidoGrupo && method === "POST" && pedidoGrupo[2] === "rpa") {
+        return handleMarcarRpaPedido(request, env, pedidoGrupo[1]);
+      }
       if (method === "GET" && path === "/api/admin/orders.csv") {
         const pedidos = await listPedidos(env.DB, 10000);
         return csvResponse(
           toCsv(pedidos, [
-            "id", "grupo", "fecha", "almacen", "codigo_material", "descripcion",
-            "proveedor", "ob_value", "cantidad", "estado",
-            "email_enviado_at", "email_error",
+            "id", "codigo_pedido", "grupo", "fecha", "almacen",
+            "codigo_material", "descripcion", "proveedor", "ob_value",
+            "cantidad", "estado", "email_enviado_at", "email_entregado_at",
+            "email_message_id", "email_error", "rpa_estado", "rpa_detalle",
+            "rpa_at",
           ]),
           "pedidos.csv",
         );
