@@ -15,11 +15,15 @@
 //     00004014 y los artículos que empiezan por 0 conservan sus ceros).
 //   - Proveedor: vacío. Autorizar cant: número.
 //
-// Trazabilidad: tras las 11 columnas originales (intactas y en el
-// mismo orden) va una columna final «Código pedido» con el código
-// único del pedido (MSM-AAAAMMDD-AAAA-NNNN), el mismo que sale en la
-// web y en el correo, para que el RPA pueda devolverlo en su
-// confirmación. En pedidos antiguos sin código la celda va vacía.
+// Solo las 11 columnas originales A-K, intactas y en el mismo
+// orden: el código de pedido (MSM-AAAAMMDD-AAAA-NNNN) NO va en el
+// Excel en ninguna columna (decisión de David); la trazabilidad va
+// en el asunto y el cuerpo del correo y en el nombre del archivo.
+// En el Excel de respuesta el RPA P174 escribe en la L «OA» (el
+// número de OA generado por línea, p. ej. 14131995; puede repetirse
+// o cambiar según proveedor/OB) y en la M «Resultado» («OK» o el
+// error de que no se ha creado): por eso no se añade ninguna
+// columna extra que pueda chocar con las suyas.
 
 export const COLUMNAS_EXCEL = [
   "Fecha solicitud",
@@ -33,7 +37,6 @@ export const COLUMNAS_EXCEL = [
   "Nº artículo",
   "Descripción",
   "Autorizar cant",
-  "Código pedido",
 ];
 
 // Valores fijos del antiguo app.py.
@@ -200,7 +203,7 @@ function celdaNumero(ref, valor, estilo) {
 }
 
 function referenciaCelda(columna, fila) {
-  // Columnas A..L: basta una letra.
+  // Columnas A..K: basta una letra.
   return `${String.fromCharCode(64 + columna)}${fila}`;
 }
 
@@ -238,10 +241,6 @@ function xmlHoja(pedido, password) {
       celdaTexto(referenciaCelda(10, fila), linea.descripcion ?? ""),
       // K: Autorizar cant (número)
       celdaNumero(referenciaCelda(11, fila), Number(linea.cantidad) || 0),
-      // L: Código pedido (texto; vacío en pedidos antiguos sin código)
-      ...(pedido.codigo_pedido
-        ? [celdaTexto(referenciaCelda(12, fila), pedido.codigo_pedido)]
-        : []),
     ];
     filas.push(`<row r="${fila}">${celdas.join("")}</row>`);
   });
@@ -255,7 +254,7 @@ function xmlHoja(pedido, password) {
   return (
     XML_DECL +
     '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">' +
-    `<dimension ref="A1:L${ultimaFila}"/>` +
+    `<dimension ref="A1:K${ultimaFila}"/>` +
     '<sheetViews><sheetView workbookViewId="0"/></sheetViews>' +
     '<sheetFormatPr defaultRowHeight="15"/>' +
     `<sheetData>${filas.join("")}</sheetData>` +
@@ -312,7 +311,7 @@ const XML_RELS_LIBRO =
 
 /**
  * Genera el Excel del pedido como Uint8Array.
- * pedido: { almacen, fecha, codigo_pedido?, lineas: [{ codigo,
+ * pedido: { almacen, fecha, lineas: [{ codigo,
  * descripcion, proveedor, ob, cantidad }] } con proveedor/OB ya
  * finales (reglas aplicadas).
  * opciones.password: contraseña de protección de la hoja; si es
