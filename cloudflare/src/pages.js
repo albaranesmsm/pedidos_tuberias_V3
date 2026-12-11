@@ -46,6 +46,25 @@ const CSS = `
   .checks label { display: inline-flex; align-items: center; gap: 6px;
                   font-weight: 400; margin: 6px 14px 6px 0; }
   .checks input { width: auto; }
+  .almacenes-tools { display: flex; flex-wrap: wrap; align-items: center;
+                     gap: 8px; margin: 8px 0; }
+  .almacenes-tools input[type="search"] { flex: 1 1 220px; width: auto; }
+  .almacenes-tools button { margin-top: 0; }
+  .almacenes-contador { font-weight: 600; }
+  .almacenes-ayuda { color: #52616e; font-size: .9rem; margin: 0 0 8px; }
+  .almacenes-lista { display: grid;
+                     grid-template-columns: repeat(auto-fill, minmax(240px, 1fr));
+                     gap: 2px 14px; max-height: 260px; overflow-y: auto;
+                     border: 1px solid #d9e1e8; border-radius: 8px;
+                     padding: 8px 12px; }
+  .almacenes-lista label { display: flex; align-items: flex-start; gap: 6px;
+                           font-weight: 400; margin: 4px 0; }
+  .almacenes-lista input { margin-top: 3px; flex: none; }
+  .almacenes-lista .sin-resultados { color: #52616e; margin: 4px 0; }
+  .etiqueta-restringido { display: inline-block; background: #fff3cd;
+                          border: 1px solid #e6cf7a; border-radius: 999px;
+                          padding: 2px 10px; font-size: .88rem;
+                          white-space: nowrap; }
   .fila { display: flex; flex-wrap: wrap; gap: 12px; }
   .fila > div { flex: 1 1 180px; }
   .acciones { white-space: nowrap; }
@@ -255,7 +274,20 @@ export function adminPage(appName, { googleEnabled = false } = {}) {
         <div><label for="m-maximo">Máximo</label><input id="m-maximo" type="number" min="1" step="1" value="1" required></div>
       </div>
       <label>Almacenes permitidos</label>
-      <div id="m-almacenes" class="checks"></div>
+      <div class="almacenes-tools">
+        <input id="m-almacen-buscar" type="search"
+               placeholder="Buscar por código o descripción"
+               aria-label="Buscar almacén por código o descripción">
+        <button type="button" id="m-marcar-todos" class="secundario pequeno">Marcar todos</button>
+        <button type="button" id="m-desmarcar-todos" class="secundario pequeno">Desmarcar todos</button>
+        <button type="button" id="m-invertir" class="secundario pequeno">Invertir</button>
+        <span id="m-almacenes-contador" class="almacenes-contador"></span>
+      </div>
+      <p class="almacenes-ayuda">Los botones actúan solo sobre los almacenes
+         visibles tras buscar; sin búsqueda, sobre todos. Para restringir un
+         artículo a unos pocos almacenes: pulsa «Desmarcar todos», busca cada
+         almacén y márcalo.</p>
+      <div id="m-almacenes" class="checks almacenes-lista"></div>
       <div class="checks"><label><input id="m-bloqueado" type="checkbox"> Bloqueado</label></div>
       <button type="submit">Guardar material</button>
       <button type="button" id="m-nuevo" class="secundario">Nuevo</button>
@@ -362,24 +394,71 @@ function pintarPedidos(pedidos) {
     pedidos.length ? html : "<tr><td>Todavía no hay pedidos.</td></tr>";
 }
 
+function normalizarTexto(texto) {
+  return String(texto || "").toLowerCase()
+    .normalize("NFD").replace(/[\\u0300-\\u036f]/g, "");
+}
+
+function checksAlmacenes(soloVisibles) {
+  var selector = "#m-almacenes label" + (soloVisibles ? ":not(.oculto)" : "") + " input";
+  return Array.prototype.slice.call(document.querySelectorAll(selector));
+}
+
+function actualizarContadorAlmacenes() {
+  var marcados = checksAlmacenes(false).filter(function (c) { return c.checked; }).length;
+  document.getElementById("m-almacenes-contador").textContent =
+    marcados + " de " + almacenes.length + " almacenes permitidos";
+}
+
+function aplicarFiltroAlmacenes() {
+  var busqueda = normalizarTexto(document.getElementById("m-almacen-buscar").value).trim();
+  var visibles = 0;
+  Array.prototype.forEach.call(
+    document.querySelectorAll("#m-almacenes label[data-busqueda]"),
+    function (label) {
+      var coincide = !busqueda || label.dataset.busqueda.indexOf(busqueda) !== -1;
+      label.className = coincide ? "" : "oculto";
+      if (coincide) visibles++;
+    }
+  );
+  var sinResultados = document.getElementById("m-almacenes-sin-resultados");
+  if (sinResultados) sinResultados.className = visibles ? "sin-resultados oculto" : "sin-resultados";
+  actualizarContadorAlmacenes();
+}
+
 function pintarChecksMaterial(seleccionados) {
   document.getElementById("m-almacenes").innerHTML = almacenes.length
     ? almacenes.map(function (a) {
         var checked = seleccionados.indexOf(a.codigo) !== -1 ? " checked" : "";
-        return '<label><input type="checkbox" value="' + esc(a.codigo) + '"' + checked + "> " +
+        var busqueda = normalizarTexto(a.codigo + " " + a.descripcion);
+        return '<label data-busqueda="' + esc(busqueda) + '"><input type="checkbox" value="' +
+          esc(a.codigo) + '"' + checked + "> " +
           esc(a.codigo) + " - " + esc(a.descripcion) + "</label>";
-      }).join("")
+      }).join("") +
+      '<p id="m-almacenes-sin-resultados" class="sin-resultados oculto">' +
+      "Ningún almacén coincide con la búsqueda.</p>"
     : "Primero crea un almacén.";
+  aplicarFiltroAlmacenes();
 }
 
 function pintarMateriales() {
   var html = "<tr><th>Código</th><th>Descripción</th><th>Proveedor</th><th>OB</th>" +
     "<th>Múltiplo</th><th>Máximo</th><th>Bloqueado</th><th>Almacenes</th><th></th></tr>";
   html += materiales.map(function (m) {
+    var resumenAlmacenes;
+    if (almacenes.length && m.almacenes.length >= almacenes.length) {
+      resumenAlmacenes = "Todos (" + almacenes.length + ")";
+    } else if (!m.almacenes.length) {
+      resumenAlmacenes = '<span class="etiqueta-restringido">Ninguno</span>';
+    } else {
+      resumenAlmacenes = '<span class="etiqueta-restringido" title="' +
+        esc(m.almacenes.join(", ")) + '">Restringido · ' + m.almacenes.length +
+        (m.almacenes.length === 1 ? " almacén" : " almacenes") + "</span>";
+    }
     return "<tr><td>" + esc(m.codigo) + "</td><td>" + esc(m.descripcion) + "</td><td>" +
       esc(m.proveedor) + "</td><td>" + esc(m.ob_value) + "</td><td>" + esc(m.multiplo) +
       "</td><td>" + esc(m.maximo) + "</td><td>" + (m.bloqueado ? "Sí" : "No") + "</td><td>" +
-      esc(m.almacenes.join(", ")) + '</td><td class="acciones">' +
+      resumenAlmacenes + '</td><td class="acciones">' +
       '<button type="button" class="secundario pequeno" data-editar-material="' + esc(m.codigo) + '">Editar</button> ' +
       '<button type="button" class="peligro pequeno" data-borrar-material="' + esc(m.codigo) + '">Eliminar</button>' +
       "</td></tr>";
@@ -435,6 +514,21 @@ function limpiarAlmacen() {
   document.getElementById("form-almacen").reset();
   document.getElementById("a-codigo").readOnly = false;
 }
+
+document.getElementById("m-almacen-buscar").addEventListener("input", aplicarFiltroAlmacenes);
+document.getElementById("m-almacenes").addEventListener("change", actualizarContadorAlmacenes);
+document.getElementById("m-marcar-todos").addEventListener("click", function () {
+  checksAlmacenes(true).forEach(function (c) { c.checked = true; });
+  actualizarContadorAlmacenes();
+});
+document.getElementById("m-desmarcar-todos").addEventListener("click", function () {
+  checksAlmacenes(true).forEach(function (c) { c.checked = false; });
+  actualizarContadorAlmacenes();
+});
+document.getElementById("m-invertir").addEventListener("click", function () {
+  checksAlmacenes(true).forEach(function (c) { c.checked = !c.checked; });
+  actualizarContadorAlmacenes();
+});
 
 document.getElementById("m-nuevo").addEventListener("click", limpiarMaterial);
 document.getElementById("a-nuevo").addEventListener("click", limpiarAlmacen);
@@ -548,6 +642,7 @@ document.getElementById("panel").addEventListener("click", async function (ev) {
       document.getElementById("m-multiplo").value = m.multiplo;
       document.getElementById("m-maximo").value = m.maximo;
       document.getElementById("m-bloqueado").checked = !!m.bloqueado;
+      document.getElementById("m-almacen-buscar").value = "";
       pintarChecksMaterial(m.almacenes);
       window.scrollTo(0, 0);
     } else if (t.dataset.borrarMaterial) {
