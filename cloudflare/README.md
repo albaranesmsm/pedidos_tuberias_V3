@@ -4,7 +4,11 @@ Versión de la app que funciona en **Cloudflare Workers + D1**, en el plan
 gratuito, como alternativa a Streamlit. La versión de Streamlit (`app.py` y
 `core.py` en la carpeta superior) sigue intacta; esta carpeta es la nueva.
 
-- La página de petición es pública: cualquiera con el enlace puede pedir.
+- La página de petición pide entrar con el **número de almacén** (4 cifras)
+  y una **contraseña común a todos los almacenes**. Tras entrar, cada
+  almacén ve solo los artículos que tiene permitidos, elige varios con sus
+  cantidades y confirma el pedido entero de una vez. La sesión de almacén
+  dura 12 horas.
 - El panel de administración (`/admin`) pide entrar con **correo y
   contraseña**. Solo entran los correos que estén en la lista de
   administradores, cada uno con su contraseña. No hace falta ninguna
@@ -13,7 +17,22 @@ gratuito, como alternativa a Streamlit. La versión de Streamlit (`app.py` y
   `https://pedidos-tuberias.<tu-subdominio>.workers.dev`. El dominio
   `workers.dev` es **gratis** y no hace falta comprar ningún dominio.
 
-Cómo funciona el acceso:
+Cómo funciona el acceso de los almacenes:
+
+- La contraseña común inicial se configura como secret
+  `WAREHOUSE_PASSWORD` (ver paso 4); no va en el código ni en la base de
+  datos. Un administrador puede cambiarla cuando quiera desde el panel
+  (sección **Contraseña de almacenes**, mínimo 6 caracteres): se guarda su
+  hash PBKDF2 en la tabla `configuracion` y a partir de ahí manda sobre el
+  secret. La contraseña anterior deja de servir para entrar al momento;
+  las sesiones ya abiertas siguen hasta que caduquen (12 horas).
+- Tras 5 intentos fallidos seguidos para un almacén, ese almacén se
+  bloquea 15 minutos. El mensaje de error es el mismo falle el almacén o
+  la contraseña, para no revelar qué almacenes existen.
+- El pedido se registra siempre para el almacén de la sesión; la página
+  no puede pedir para otro almacén aunque se manipule.
+
+Cómo funciona el acceso de los administradores:
 
 - Cada administrador crea su contraseña (mínimo 10 caracteres) desde un
   **enlace de activación** de un solo uso que caduca a los 7 días. En la
@@ -50,8 +69,11 @@ La opción B usa comandos en tu ordenador.
 ## Paso 3. Crear las tablas (migraciones)
 
 Las tablas se crean con los archivos de `migrations/`:
-`0001_init.sql` (materiales, almacenes, pedidos, administradores) y
-`0002_password_login.sql` (contraseñas y enlaces de activación).
+`0001_init.sql` (materiales, almacenes, pedidos, administradores),
+`0002_password_login.sql` (contraseñas y enlaces de activación) y
+`0003_almacen_login.sql` (login de almacén: tabla `configuracion`,
+contador de intentos y columna `grupo` en pedidos para agrupar las
+líneas de un mismo pedido).
 
 - **Con comandos** (opción B): dentro de esta carpeta, ejecuta
   `npx wrangler d1 migrations apply pedidos-tuberias --remote`
@@ -60,13 +82,16 @@ Las tablas se crean con los archivos de `migrations/`:
 - **Sin comandos**: en el panel, abre tu base D1 → pestaña **Console**,
   pega el contenido de cada archivo de `migrations/` en orden y ejecútalo.
 
-Si la base ya existía con la migración 0001 aplicada, solo falta aplicar
-la 0002.
+Si la base ya existía con las migraciones 0001 y 0002 aplicadas, solo
+falta aplicar la 0003. Ojo: la 0003 se aplica **una sola vez** (su
+`ALTER TABLE pedidos ADD COLUMN grupo` fallaría si se repite). Con
+`wrangler d1 migrations apply` no hay problema: wrangler recuerda qué
+migraciones ya aplicó y no las repite.
 
 La base empieza vacía: al entrar al panel crearás primero los almacenes y
 después los materiales. Los datos de la versión Streamlit no se copian solos.
 
-## Paso 4. Configurar el único secret imprescindible
+## Paso 4. Configurar los secrets imprescindibles
 
 En el panel de Cloudflare: **Workers & Pages → pedidos-tuberias →
 Settings → Variables and Secrets**. Añade como **Secret** (cifrado):
@@ -74,10 +99,13 @@ Settings → Variables and Secrets**. Añade como **Secret** (cifrado):
 | Nombre | Valor |
 | --- | --- |
 | `SESSION_SECRET` | Una frase larga y aleatoria (mínimo 32 caracteres). Sirve para firmar las sesiones; si la cambias, todo el mundo tendrá que volver a entrar. |
+| `WAREHOUSE_PASSWORD` | La contraseña común inicial de los almacenes, la que tecleará cada almacén junto a su número para entrar a pedir. No la escribas en el código ni en GitHub. Después se puede cambiar desde el panel (sección **Contraseña de almacenes**) sin tocar este secret. |
 
-Con comandos sería `npx wrangler secret put SESSION_SECRET`.
+Con comandos sería `npx wrangler secret put SESSION_SECRET` y
+`npx wrangler secret put WAREHOUSE_PASSWORD`.
 
-Eso es todo: el login con correo y contraseña no necesita más secrets.
+Eso es todo: el login de administradores con correo y contraseña no
+necesita más secrets.
 
 ## Paso 5. Desplegar la app
 
@@ -149,7 +177,8 @@ así que tu enlace de activación inicial se genera a mano una sola vez:
 
 1. En el panel, sección **Administradores**, escribe el correo de la
    persona y elige el rol:
-   - **Administrador**: gestiona materiales, almacenes, disclaimer y pedidos.
+   - **Administrador**: gestiona materiales, almacenes, disclaimer, pedidos
+     y la contraseña común de almacenes.
    - **Superadministrador**: además puede añadir o quitar administradores
      y restablecer contraseñas.
 2. Al añadirla, el panel te muestra su **enlace de activación**. Cópialo
@@ -190,11 +219,24 @@ Para probar en local crea un archivo `.dev.vars` en esta carpeta
 
 ```
 SESSION_SECRET=una-frase-larga-de-prueba
+WAREHOUSE_PASSWORD=una-clave-de-almacen-de-prueba
 ```
 
 Y crea la base local con `npx wrangler d1 migrations apply pedidos-tuberias --local`,
 siguiendo después el paso 6 contra la base local (`--local` en vez de
 `--remote`) para generar tu enlace de activación.
+
+## Nota para quien toque la API
+
+- `GET /api/catalog` y `POST /api/orders` exigen sesión de almacén
+  (cookie `almacen_session`, creada por `POST /api/almacen/login`).
+- El pedido nuevo es `POST /api/orders` con
+  `{ "lineas": [{ "codigo": "...", "cantidad": 10 }, ...] }` (1 a 50
+  líneas, sin artículos repetidos). Si una línea falla no se registra
+  ninguna. Todas las filas comparten el mismo `grupo`.
+- Se sigue aceptando el formato antiguo de una línea
+  `{ "codigo_material": "...", "cantidad": 10 }`, pero el campo
+  `almacen` del cuerpo se ignora: manda el almacén de la sesión.
 
 ## Límites del plan gratuito
 
