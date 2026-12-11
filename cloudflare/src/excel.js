@@ -14,6 +14,12 @@
 //   - LM aux, Cód Prov, Dir entr, Nº artículo y OB: texto (así el
 //     00004014 y los artículos que empiezan por 0 conservan sus ceros).
 //   - Proveedor: vacío. Autorizar cant: número.
+//
+// Trazabilidad: tras las 11 columnas originales (intactas y en el
+// mismo orden) va una columna final «Código pedido» con el código
+// único del pedido (MSM-AAAAMMDD-AAAA-NNNN), el mismo que sale en la
+// web y en el correo, para que el RPA pueda devolverlo en su
+// confirmación. En pedidos antiguos sin código la celda va vacía.
 
 export const COLUMNAS_EXCEL = [
   "Fecha solicitud",
@@ -27,6 +33,7 @@ export const COLUMNAS_EXCEL = [
   "Nº artículo",
   "Descripción",
   "Autorizar cant",
+  "Código pedido",
 ];
 
 // Valores fijos del antiguo app.py.
@@ -48,9 +55,14 @@ export function fechaIso(fecha) {
   return new Date().toISOString().slice(0, 10);
 }
 
-/** Nombre de archivo del antiguo app.py: TubQuim_{almacen}_{fecha}.xlsx */
-export function nombreArchivoExcel(almacen, fecha) {
-  return `TubQuim_${almacen}_${fechaIso(fecha)}.xlsx`;
+/**
+ * Nombre de archivo: TubQuim_{almacen}_{fecha}_{codigo}.xlsx con el
+ * código de pedido para trazabilidad; sin código (pedidos antiguos)
+ * queda el nombre del antiguo app.py, TubQuim_{almacen}_{fecha}.xlsx.
+ */
+export function nombreArchivoExcel(almacen, fecha, codigoPedido) {
+  const base = `TubQuim_${almacen}_${fechaIso(fecha)}`;
+  return codigoPedido ? `${base}_${codigoPedido}.xlsx` : `${base}.xlsx`;
 }
 
 /** "yyyy-mm-dd" -> número de serie de fecha de Excel (base 1899-12-30). */
@@ -188,7 +200,7 @@ function celdaNumero(ref, valor, estilo) {
 }
 
 function referenciaCelda(columna, fila) {
-  // Columnas A..K: basta una letra.
+  // Columnas A..L: basta una letra.
   return `${String.fromCharCode(64 + columna)}${fila}`;
 }
 
@@ -226,6 +238,10 @@ function xmlHoja(pedido, password) {
       celdaTexto(referenciaCelda(10, fila), linea.descripcion ?? ""),
       // K: Autorizar cant (número)
       celdaNumero(referenciaCelda(11, fila), Number(linea.cantidad) || 0),
+      // L: Código pedido (texto; vacío en pedidos antiguos sin código)
+      ...(pedido.codigo_pedido
+        ? [celdaTexto(referenciaCelda(12, fila), pedido.codigo_pedido)]
+        : []),
     ];
     filas.push(`<row r="${fila}">${celdas.join("")}</row>`);
   });
@@ -239,7 +255,7 @@ function xmlHoja(pedido, password) {
   return (
     XML_DECL +
     '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">' +
-    `<dimension ref="A1:K${ultimaFila}"/>` +
+    `<dimension ref="A1:L${ultimaFila}"/>` +
     '<sheetViews><sheetView workbookViewId="0"/></sheetViews>' +
     '<sheetFormatPr defaultRowHeight="15"/>' +
     `<sheetData>${filas.join("")}</sheetData>` +
@@ -296,8 +312,9 @@ const XML_RELS_LIBRO =
 
 /**
  * Genera el Excel del pedido como Uint8Array.
- * pedido: { almacen, fecha, lineas: [{ codigo, descripcion, proveedor,
- * ob, cantidad }] } con proveedor/OB ya finales (reglas aplicadas).
+ * pedido: { almacen, fecha, codigo_pedido?, lineas: [{ codigo,
+ * descripcion, proveedor, ob, cantidad }] } con proveedor/OB ya
+ * finales (reglas aplicadas).
  * opciones.password: contraseña de protección de la hoja; si es
  * undefined se usa la del antiguo app.py, y si es "" o null la hoja va
  * sin proteger.
