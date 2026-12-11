@@ -157,3 +157,52 @@ test("error HTTP de Brevo y error de red no lanzan", async () => {
     detalle: "sin conexión",
   });
 });
+
+test("correo de incidencia: CC al contacto, replyTo y todos los datos", async () => {
+  const { enviarCorreoIncidencia, componerCorreoIncidencia } =
+    await import("../src/correo.js");
+  const incidencia = {
+    tipo_etiqueta: "Otras consultas",
+    texto: "¿Cuándo llega?",
+    contacto_email: "persona@example.com",
+    contacto_telefono: "+34612345678",
+    created_at: "2026-12-11T13:00:00.000Z",
+  };
+  const { asunto, cuerpo } = componerCorreoIncidencia(incidencia, PEDIDO);
+  assert.equal(
+    asunto,
+    "Incidencia Otras consultas · Pedido MSM-20261211-8005-0001 · Almacén 8005",
+  );
+  for (const fragmento of [
+    "Código de pedido: MSM-20261211-8005-0001",
+    "Almacén: 8005 - Almacén especial de prueba",
+    "Tipo de incidencia: Otras consultas",
+    "Consulta: ¿Cuándo llega?",
+    "Correo de contacto: persona@example.com",
+    "Teléfono de contacto: +34612345678",
+    "Fecha de la incidencia: 2026-12-11T13:00:00.000Z",
+    "Fecha del pedido: 2026-12-11",
+    "- 1600051 · cantidad 25",
+  ]) {
+    assert.ok(cuerpo.includes(fragmento), fragmento);
+  }
+
+  let peticion;
+  const resultado = await enviarCorreoIncidencia(
+    { BREVO_API_KEY: "clave-de-prueba", EMAIL_FROM: "pedidos@example.com" },
+    incidencia,
+    PEDIDO,
+    "incidencias@example.com",
+    async (url, opciones) => {
+      peticion = { url, opciones };
+      return new Response("{}", { status: 201 });
+    },
+  );
+  assert.equal(resultado.enviado, true);
+  assert.equal(resultado.destinatario, "incidencias@example.com");
+  const enviado = JSON.parse(peticion.opciones.body);
+  assert.deepEqual(enviado.to, [{ email: "incidencias@example.com" }]);
+  assert.deepEqual(enviado.cc, [{ email: "persona@example.com" }]);
+  assert.equal(enviado.replyTo.email, "persona@example.com");
+  assert.equal(enviado.attachment, undefined);
+});
