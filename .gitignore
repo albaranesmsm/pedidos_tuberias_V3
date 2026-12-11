@@ -4,3 +4,7 @@ config.db-wal
 .streamlit/secrets.toml
 __pycache__/
 *.pyc
+
+# Cloudflare
+.wrangler/
+.dev.vars
