@@ -1,0 +1,6 @@
+config.db
+config.db-shm
+config.db-wal
+.streamlit/secrets.toml
+__pycache__/
+*.pyc
