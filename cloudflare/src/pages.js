@@ -1,6 +1,11 @@
 // Páginas HTML con CSS y JS inline: sin CDNs ni fuentes externas,
 // para que la app funcione entera en el plan gratuito de Cloudflare.
+// Diseño corporativo Mahou San Miguel: cabecera blanca con el logo
+// oficial embebido (src/logo.js, data URI), rojo Mahou #ED1C24 como
+// acento, texto negro/gris y tarjetas claras con sombra suave.
 // Todo dato que viene de la API se escapa antes de interpolarlo en HTML.
+
+import { LOGO_MAHOU_DATA_URI } from "./logo.js";
 
 export function escapeHtml(value) {
   return String(value ?? "")
@@ -12,37 +17,67 @@ export function escapeHtml(value) {
 }
 
 const CSS = `
+  :root {
+    --mahou-rojo: #ED1C24;
+    --mahou-rojo-oscuro: #c8102e;
+    --tinta: #191919;
+    --gris: #5a5a5a;
+    --borde: #e3e3e3;
+    --fondo: #f7f5f2;
+  }
   * { box-sizing: border-box; }
   body { font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
-         margin: 0; padding: 16px; background: #f4f6f8; color: #1c2733; }
+         margin: 0; padding: 0 16px 32px; background: var(--fondo);
+         color: var(--tinta); }
   main { max-width: 960px; margin: 0 auto; }
-  h1 { font-size: 1.5rem; margin: 8px 0 16px; }
+  .marca { background: #fff; margin: 0 -16px 20px; padding: 14px 16px;
+           border-bottom: 3px solid var(--mahou-rojo);
+           box-shadow: 0 2px 10px rgba(25, 25, 25, .06); }
+  .marca-interior { max-width: 960px; margin: 0 auto; display: flex;
+                    flex-wrap: wrap; align-items: center; gap: 8px 18px; }
+  .marca img { height: 40px; width: auto; display: block; }
+  .marca .marca-titulo { font-weight: 700; letter-spacing: .04em;
+                         text-transform: uppercase; font-size: .95rem; }
+  .marca .marca-subtitulo { color: var(--gris); font-size: .9rem; }
+  h1 { font-size: 1.5rem; margin: 8px 0 16px; letter-spacing: .01em; }
   h2 { font-size: 1.15rem; margin: 0 0 12px; }
-  section { background: #fff; border: 1px solid #d9e1e8; border-radius: 10px;
-            padding: 16px; margin-bottom: 16px; }
+  section { background: #fff; border: 1px solid var(--borde);
+            border-radius: 14px; padding: 18px; margin-bottom: 16px;
+            box-shadow: 0 2px 12px rgba(25, 25, 25, .05); }
   label { display: block; font-weight: 600; margin: 12px 0 4px; }
   input, select, textarea { width: 100%; padding: 10px; font-size: 1rem;
-    border: 1px solid #b9c6d2; border-radius: 8px; background: #fff; }
+    border: 1px solid #c9c9c9; border-radius: 10px; background: #fff;
+    color: var(--tinta); }
+  input:focus, select:focus, textarea:focus {
+    outline: 2px solid rgba(237, 28, 36, .35); border-color: var(--mahou-rojo); }
   textarea { min-height: 90px; }
   button, .boton { display: inline-block; padding: 10px 18px; font-size: 1rem;
-    border: 0; border-radius: 8px; background: #1463b8; color: #fff;
+    font-weight: 600; border: 0; border-radius: 10px;
+    background: var(--mahou-rojo); color: #fff;
     cursor: pointer; text-decoration: none; margin-top: 14px; }
-  button.secundario, .boton.secundario { background: #e8eef4; color: #1c2733; }
-  button.peligro { background: #b3261e; }
+  button:hover, .boton:hover { background: var(--mahou-rojo-oscuro); }
+  button.secundario, .boton.secundario { background: #f0ece8; color: var(--tinta); }
+  button.secundario:hover, .boton.secundario:hover { background: #e4ddd4; }
+  button.peligro { background: #8f1d1d; }
   button.pequeno { padding: 6px 12px; font-size: .9rem; margin-top: 0; }
   button:disabled { opacity: .5; cursor: default; }
-  .info { background: #eef4fb; border-radius: 8px; padding: 12px; margin-top: 12px; }
-  .disclaimer { background: #fff8e1; border: 1px solid #e6cf7a; border-radius: 8px;
-                padding: 12px; margin-top: 16px; white-space: pre-wrap; }
-  .errores { background: #fdecea; border: 1px solid #e5a09c; border-radius: 8px;
-             padding: 12px 12px 12px 32px; margin-top: 14px; }
-  .exito { background: #e6f4ea; border: 1px solid #8fce9f; border-radius: 8px;
-           padding: 12px; margin-top: 14px; }
-  .oculto { display: none; }
+  a { color: var(--mahou-rojo-oscuro); }
+  .info { background: #fdf3f3; border: 1px solid #f3c2c4; border-radius: 10px;
+          padding: 12px; margin-top: 12px; }
+  .disclaimer { background: #fff8e1; border: 1px solid #e6cf7a;
+                border-radius: 10px; padding: 12px; margin-top: 16px;
+                white-space: pre-wrap; }
+  .errores { background: #fdecea; border: 1px solid #e5a09c;
+             border-radius: 10px; padding: 12px 12px 12px 32px; margin-top: 14px; }
+  .exito { background: #e6f4ea; border: 1px solid #8fce9f;
+           border-radius: 10px; padding: 12px; margin-top: 14px; }
+  .oculto { display: none !important; }
   .tabla { overflow-x: auto; margin-top: 12px; }
   table { border-collapse: collapse; width: 100%; font-size: .95rem; }
-  th, td { border-bottom: 1px solid #e1e8ef; padding: 8px; text-align: left;
-           vertical-align: top; }
+  th, td { border-bottom: 1px solid var(--borde); padding: 8px;
+           text-align: left; vertical-align: top; }
+  th { text-transform: uppercase; font-size: .78rem; letter-spacing: .05em;
+       color: var(--gris); }
   .checks label { display: inline-flex; align-items: center; gap: 6px;
                   font-weight: 400; margin: 6px 14px 6px 0; }
   .checks input { width: auto; }
@@ -51,48 +86,83 @@ const CSS = `
   .almacenes-tools input[type="search"] { flex: 1 1 220px; width: auto; }
   .almacenes-tools button { margin-top: 0; }
   .almacenes-contador { font-weight: 600; }
-  .almacenes-ayuda { color: #52616e; font-size: .9rem; margin: 0 0 8px; }
+  .almacenes-ayuda { color: var(--gris); font-size: .9rem; margin: 0 0 8px; }
   .almacenes-lista { display: grid;
                      grid-template-columns: repeat(auto-fill, minmax(240px, 1fr));
                      gap: 2px 14px; max-height: 260px; overflow-y: auto;
-                     border: 1px solid #d9e1e8; border-radius: 8px;
+                     border: 1px solid var(--borde); border-radius: 10px;
                      padding: 8px 12px; }
   .almacenes-lista label { display: flex; align-items: flex-start; gap: 6px;
                            font-weight: 400; margin: 4px 0; }
   .almacenes-lista input { margin-top: 3px; flex: none; }
-  .almacenes-lista .sin-resultados { color: #52616e; margin: 4px 0; }
+  .almacenes-lista .sin-resultados { color: var(--gris); margin: 4px 0; }
   .etiqueta-restringido { display: inline-block; background: #fff3cd;
                           border: 1px solid #e6cf7a; border-radius: 999px;
                           padding: 2px 10px; font-size: .88rem;
                           white-space: nowrap; }
+  .estado { display: inline-block; border-radius: 999px; padding: 2px 10px;
+            font-size: .88rem; font-weight: 600; white-space: nowrap;
+            border: 1px solid transparent; }
+  .estado-gris { background: #eeeeee; border-color: #cfcfcf; color: #444; }
+  .estado-azul { background: #e3eefc; border-color: #a9c6f2; color: #17457e; }
+  .estado-verde { background: #e0f2e4; border-color: #93cf9f; color: #14532d; }
+  .estado-rojo { background: #fde3e4; border-color: #f0a3a8; color: #8f1d1d; }
+  .codigo-pedido { font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+                   font-weight: 700; white-space: nowrap; }
+  .codigo-pedido-grande { font-size: 1.35rem; color: var(--mahou-rojo-oscuro); }
   .fila { display: flex; flex-wrap: wrap; gap: 12px; }
   .fila > div { flex: 1 1 180px; }
   .acciones { white-space: nowrap; }
+  .acciones .boton, .acciones button { margin: 2px 4px 2px 0; }
   .cabecera { display: flex; flex-wrap: wrap; align-items: center;
               justify-content: space-between; gap: 8px; }
   .login { max-width: 420px; margin: 24px auto; }
   .login button { width: 100%; }
+  .pestanas { display: flex; gap: 8px; margin: 16px 0 4px; flex-wrap: wrap; }
+  .pestanas button { margin-top: 0; background: #f0ece8; color: var(--tinta);
+                     border-radius: 999px; }
+  .pestanas button.activa { background: var(--mahou-rojo); color: #fff; }
   .articulo { display: flex; flex-wrap: wrap; align-items: center;
               justify-content: space-between; gap: 8px 16px;
-              border-bottom: 1px solid #e1e8ef; padding: 12px 0; }
+              border-bottom: 1px solid var(--borde); padding: 12px 0; }
   .articulo .datos { flex: 1 1 240px; min-width: 0; }
   .articulo .descripcion { font-weight: 600; }
-  .articulo .detalle { color: #52616e; font-size: .92rem; margin-top: 2px; }
-  .articulo.seleccionado { background: #eef4fb; border-radius: 8px;
+  .articulo .detalle { color: var(--gris); font-size: .92rem; margin-top: 2px; }
+  .articulo.seleccionado { background: #fdf3f3; border-radius: 10px;
                            padding-left: 8px; padding-right: 8px; }
   .cantidad-control { display: flex; align-items: center; gap: 6px; flex: none; }
   .cantidad-control button { margin-top: 0; padding: 8px 14px; }
   .cantidad-control input { width: 96px; text-align: center; }
   .resumen-bar { position: sticky; bottom: 0; display: flex; flex-wrap: wrap;
                  align-items: center; justify-content: space-between; gap: 8px;
-                 background: #fff; border: 1px solid #d9e1e8; border-radius: 10px;
+                 background: #fff; border: 1px solid var(--borde);
+                 border-top: 3px solid var(--mahou-rojo); border-radius: 14px;
                  padding: 12px 16px; margin-bottom: 16px;
-                 box-shadow: 0 -2px 10px rgba(28, 39, 51, .08); }
+                 box-shadow: 0 -2px 12px rgba(25, 25, 25, .08); }
   .resumen-bar button { margin-top: 0; }
   .resumen-texto { font-weight: 600; }
+  .pedido-card { border: 1px solid var(--borde); border-radius: 12px;
+                 padding: 14px; margin-top: 12px; background: #fff; }
+  .pedido-card .cabecera { align-items: flex-start; }
+  .pedido-meta { color: var(--gris); font-size: .92rem; margin-top: 4px; }
+  .pedido-estado-desc { color: var(--gris); font-size: .92rem; margin-top: 6px; }
+  .leyenda-estados { color: var(--gris); font-size: .92rem; }
+  .leyenda-estados li { margin: 4px 0; }
+  .salud-grid { display: grid; gap: 12px;
+                grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+                margin-top: 12px; }
+  .salud-card { border: 1px solid var(--borde); border-radius: 12px;
+                padding: 14px; background: #fff; }
+  .salud-card .salud-numero { font-size: 1.8rem; font-weight: 800;
+                              line-height: 1; }
+  .salud-card .salud-etiqueta { color: var(--gris); font-size: .9rem;
+                                margin-top: 6px; }
+  .salud-card.con-incidencias { border-color: #f0a3a8; background: #fdf3f3; }
+  .salud-card.con-incidencias .salud-numero { color: var(--mahou-rojo-oscuro); }
+  .salud-ok { color: #14532d; font-weight: 600; }
 `;
 
-function layout(title, bodyHtml, script) {
+function layout(title, bodyHtml, script, subtitulo = "") {
   return `<!DOCTYPE html>
 <html lang="es">
 <head>
@@ -102,6 +172,15 @@ function layout(title, bodyHtml, script) {
 <style>${CSS}</style>
 </head>
 <body>
+<header class="marca">
+  <div class="marca-interior">
+    <img src="${LOGO_MAHOU_DATA_URI}" alt="Mahou San Miguel">
+    <div>
+      <div class="marca-titulo">Petición de materiales</div>
+      ${subtitulo ? `<div class="marca-subtitulo">${escapeHtml(subtitulo)}</div>` : ""}
+    </div>
+  </div>
+</header>
 <main>
 ${bodyHtml}
 </main>
@@ -115,6 +194,28 @@ function esc(v) {
 function mostrarErrores(el, errores) {
   el.className = "errores";
   el.innerHTML = errores.map(function (e) { return "<li>" + esc(e) + "</li>"; }).join("");
+}
+var ESTADOS_ETIQUETAS = {
+  pendiente: ["Pendiente de envío", "gris"],
+  enviado: ["Enviado", "azul"],
+  entregado: ["Entregado", "verde"],
+  incidencia_correo: ["Incidencia de correo", "rojo"],
+  confirmado_rpa: ["Confirmado", "verde"],
+  incidencia_rpa: ["Incidencia", "rojo"]
+};
+function etiquetaEstado(pedido) {
+  var clave = pedido.estado_visible || pedido.estado || "pendiente";
+  var datos = ESTADOS_ETIQUETAS[clave] || ESTADOS_ETIQUETAS.pendiente;
+  var etiqueta = pedido.estado_etiqueta || datos[0];
+  var color = pedido.estado_color || datos[1];
+  var titulo = pedido.estado_descripcion
+    ? ' title="' + esc(pedido.estado_descripcion) + '"' : "";
+  return '<span class="estado estado-' + esc(color) + '"' + titulo + ">" +
+    esc(etiqueta) + "</span>";
+}
+function fechaBonita(fecha) {
+  if (!fecha) return "";
+  return String(fecha).replace("T", " ").replace(/\\+00:00$/, "").slice(0, 16);
 }
 async function api(ruta, opciones) {
   opciones = opciones || {};
@@ -170,14 +271,38 @@ export function publicPage(appName) {
       <button id="salir-almacen" type="button" class="secundario pequeno">
         Salir / cambiar almacén</button>
     </div>
+    <div class="pestanas" role="tablist">
+      <button id="tab-nuevo" type="button" class="activa">Nuevo pedido</button>
+      <button id="tab-mis-pedidos" type="button">Mis pedidos</button>
+    </div>
     <div id="mensaje"></div>
-    <div id="disclaimer" class="disclaimer oculto"></div>
-    <label for="buscar-articulo">Buscar artículo</label>
-    <input id="buscar-articulo" type="search"
-           placeholder="Por descripción o referencia">
-    <div id="lista-articulos"></div>
+    <div id="vista-nuevo">
+      <div id="disclaimer" class="disclaimer oculto"></div>
+      <label for="buscar-articulo">Buscar artículo</label>
+      <input id="buscar-articulo" type="search"
+             placeholder="Por descripción o referencia">
+      <div id="lista-articulos"></div>
+    </div>
+    <div id="vista-mis-pedidos" class="oculto">
+      <p>Estos son los pedidos de tu almacén y en qué punto está cada uno.
+         Guarda el <strong>código de pedido</strong>: es la referencia
+         para cualquier consulta.</p>
+      <ul class="leyenda-estados">
+        <li><span class="estado estado-gris">Pendiente de envío</span>
+            registrado, el correo aún no ha salido.</li>
+        <li><span class="estado estado-azul">Enviado</span>
+            correo enviado con el Excel, esperando confirmación.</li>
+        <li><span class="estado estado-verde">Entregado</span>
+            el correo llegó a destino, esperando confirmación del RPA.</li>
+        <li><span class="estado estado-verde">Confirmado</span>
+            el RPA ejecutó la orden correctamente.</li>
+        <li><span class="estado estado-rojo">Incidencia</span>
+            algo falló en el correo o en la ejecución; mira el detalle.</li>
+      </ul>
+      <div id="lista-mis-pedidos"></div>
+    </div>
   </section>
-  <div class="resumen-bar">
+  <div id="barra-resumen" class="resumen-bar">
     <span id="resumen" class="resumen-texto">Sin artículos seleccionados</span>
     <button id="confirmar" type="button" disabled>Confirmar pedido</button>
   </div>
@@ -186,9 +311,15 @@ export function publicPage(appName) {
 <section id="exito" class="oculto">
   <div class="exito"><strong>Pedido registrado.</strong>
     <span id="exito-almacen"></span><br>
-    <span id="exito-correo"></span></div>
+    Código de pedido:
+    <span id="exito-codigo" class="codigo-pedido codigo-pedido-grande"></span>
+    <span id="exito-estado"></span><br>
+    <span id="exito-correo"></span><br>
+    Guarda el código: con él puedes seguir el estado en «Mis pedidos»
+    y es la referencia para cualquier consulta.</div>
   <div class="tabla"><table id="tabla-exito"></table></div>
   <button id="otro-pedido" type="button">Hacer otro pedido</button>
+  <button id="ver-mis-pedidos" type="button" class="secundario">Ver mis pedidos</button>
 </section>
 
 <p><a href="/admin">Acceso administradores</a></p>`;
@@ -210,6 +341,84 @@ function mostrar(id) {
       seccion === id ? (seccion === "entrar" ? "login" : "") : "oculto";
   });
 }
+
+function mostrarVista(vista) {
+  var esNuevo = vista === "nuevo";
+  document.getElementById("vista-nuevo").className = esNuevo ? "" : "oculto";
+  document.getElementById("vista-mis-pedidos").className = esNuevo ? "oculto" : "";
+  document.getElementById("barra-resumen").className =
+    esNuevo ? "resumen-bar" : "resumen-bar oculto";
+  document.getElementById("tab-nuevo").className = esNuevo ? "activa" : "";
+  document.getElementById("tab-mis-pedidos").className = esNuevo ? "" : "activa";
+}
+
+function pintarMisPedidos(pedidos) {
+  var lista = document.getElementById("lista-mis-pedidos");
+  if (!pedidos.length) {
+    lista.innerHTML = "<p>Tu almacén todavía no ha hecho ningún pedido.</p>";
+    return;
+  }
+  lista.innerHTML = pedidos.map(function (p) {
+    var detalleRpa = p.rpa_detalle
+      ? '<div class="pedido-estado-desc">Detalle RPA: ' + esc(p.rpa_detalle) + "</div>"
+      : "";
+    var errorCorreo = p.estado_visible === "incidencia_correo" && p.email_error
+      ? '<div class="pedido-estado-desc">' + esc(p.email_error) + "</div>"
+      : "";
+    var boton = p.codigo_pedido
+      ? '<button type="button" class="secundario pequeno" data-detalle-pedido="' +
+        esc(p.codigo_pedido) + '">Ver detalle</button>'
+      : "";
+    return '<article class="pedido-card"><div class="cabecera"><div>' +
+      '<span class="codigo-pedido">' + esc(p.referencia) + "</span> " +
+      etiquetaEstado(p) +
+      '<div class="pedido-meta">' + esc(fechaBonita(p.fecha)) + " · " +
+      esc(p.total_lineas) + (p.total_lineas === 1 ? " artículo" : " artículos") +
+      " · " + esc(p.total_unidades) + " unidades</div></div>" +
+      boton + "</div>" +
+      '<div class="pedido-estado-desc">' + esc(p.estado_descripcion || "") + "</div>" +
+      detalleRpa + errorCorreo +
+      '<div id="detalle-' + esc(p.referencia) + '"></div></article>';
+  }).join("");
+}
+
+async function cargarMisPedidos() {
+  var datos = await api("/api/almacen/pedidos");
+  pintarMisPedidos(datos.pedidos);
+}
+
+document.getElementById("tab-nuevo").addEventListener("click", function () {
+  mostrarVista("nuevo");
+});
+document.getElementById("tab-mis-pedidos").addEventListener("click", async function () {
+  mostrarVista("mis");
+  divMensaje.className = ""; divMensaje.innerHTML = "";
+  try {
+    await cargarMisPedidos();
+  } catch (err) {
+    if (err.status === 401) volverAlLogin("Tu sesión ha caducado. Vuelve a entrar.");
+    else mostrarErrores(divMensaje, err.errores || ["No se han podido cargar tus pedidos."]);
+  }
+});
+document.getElementById("lista-mis-pedidos").addEventListener("click", async function (ev) {
+  var codigo = ev.target.dataset.detallePedido;
+  if (!codigo) return;
+  var destino = document.getElementById("detalle-" + codigo);
+  if (!destino) return;
+  if (destino.innerHTML) { destino.innerHTML = ""; return; }
+  try {
+    var datos = await api("/api/almacen/pedidos/" + encodeURIComponent(codigo));
+    destino.innerHTML = '<div class="tabla"><table>' +
+      "<tr><th>Artículo</th><th>Descripción</th><th>Proveedor</th><th>OB</th><th>Cantidad</th></tr>" +
+      datos.pedido.lineas.map(function (l) {
+        return "<tr><td>" + esc(l.codigo) + "</td><td>" + esc(l.descripcion) +
+          "</td><td>" + esc(l.proveedor) + "</td><td>" + esc(l.ob) +
+          "</td><td>" + esc(l.cantidad) + "</td></tr>";
+      }).join("") + "</table></div>";
+  } catch (err) {
+    mostrarErrores(divMensaje, err.errores || ["No se ha podido cargar el detalle."]);
+  }
+});
 
 function seleccionadas() {
   return catalogo.materiales.filter(function (m) {
@@ -345,6 +554,7 @@ async function cargarCatalogo() {
   divMensaje.className = ""; divMensaje.innerHTML = "";
   pintarArticulos();
   actualizarResumen();
+  mostrarVista("nuevo");
   mostrar("pedido");
 }
 
@@ -396,6 +606,8 @@ document.getElementById("confirmar").addEventListener("click", async function ()
     });
     document.getElementById("exito-almacen").textContent =
       "Almacén " + datos.almacen + " - " + datos.descripcion + ".";
+    document.getElementById("exito-codigo").textContent = datos.codigo_pedido || "";
+    document.getElementById("exito-estado").innerHTML = etiquetaEstado(datos);
     document.getElementById("exito-correo").textContent = datos.mensaje || "";
     document.getElementById("tabla-exito").innerHTML =
       "<tr><th>Artículo</th><th>Descripción</th><th>Cantidad</th></tr>" +
@@ -423,6 +635,16 @@ document.getElementById("otro-pedido").addEventListener("click", async function 
   }
 });
 
+document.getElementById("ver-mis-pedidos").addEventListener("click", async function () {
+  try {
+    await cargarCatalogo();
+    mostrarVista("mis");
+    await cargarMisPedidos();
+  } catch (err) {
+    volverAlLogin("Tu sesión ha caducado. Vuelve a entrar.");
+  }
+});
+
 (async function iniciar() {
   try {
     await api("/api/almacen/sesion");
@@ -433,7 +655,7 @@ document.getElementById("otro-pedido").addEventListener("click", async function 
 })();
 `;
 
-  return layout(appName, body, script);
+  return layout(appName, body, script, "Tuberías y químicos");
 }
 
 // ---------------- Página de administración ----------------
@@ -469,11 +691,29 @@ export function adminPage(appName, { googleEnabled = false } = {}) {
 
 <div id="panel" class="oculto">
   <section>
+    <h2>Salud de los pedidos</h2>
+    <p>Resumen de incidencias para detectar problemas sin revisar
+       pedido a pedido: correos que no han salido o han rebotado,
+       incidencias del RPA y pedidos enviados que llevan más de
+       48 horas sin confirmación.</p>
+    <div id="resumen-salud"></div>
+    <div id="lista-salud"></div>
+  </section>
+
+  <section>
     <h2>Pedidos</h2>
-    <p>Al confirmarse, cada pedido se envía por correo con su Excel
-       adjunto y queda como <strong>enviado</strong>. Si el correo no
-       está configurado o el envío falla, queda como
-       <strong>pendiente</strong> y se puede reenviar desde aquí.</p>
+    <p>Cada pedido tiene un <strong>código único</strong>
+       (MSM-AAAAMMDD-AAAA-NNNN) que viaja en la web, en el correo y en
+       el Excel. Al confirmarse se envía el correo con el Excel adjunto
+       y queda como <strong>enviado</strong>; el webhook de Brevo lo
+       pasa a <strong>entregado</strong> o a
+       <strong>incidencia de correo</strong> si rebota, y la respuesta
+       del RPA lo deja <strong>confirmado</strong> o con
+       <strong>incidencia</strong>. Si el correo no sale, queda
+       <strong>pendiente</strong> y se puede reenviar desde aquí.
+       Mientras no haya integración automática con la bandeja de
+       confirmaciones, la respuesta del RPA se puede registrar a mano
+       con los botones de cada pedido.</p>
     <a class="boton secundario" href="/api/admin/orders.csv">Descargar pedidos (CSV)</a>
     <div class="tabla"><table id="tabla-pedidos"></table></div>
   </section>
@@ -614,8 +854,10 @@ async function cargarPanel() {
     api("/api/admin/materiales"),
     api("/api/admin/almacenes"),
     api("/api/admin/disclaimer"),
-    api("/api/admin/correo-destinatario")
+    api("/api/admin/correo-destinatario"),
+    api("/api/admin/salud")
   ]);
+  pintarSalud(datos[5]);
   pintarPedidos(datos[0].pedidos);
   materiales = datos[1].materiales;
   almacenes = datos[2].almacenes;
@@ -631,18 +873,86 @@ async function cargarPanel() {
   }
 }
 
+function accionesPedido(grupo) {
+  if (!grupo) return "";
+  return '<a class="boton secundario pequeno" href="/api/admin/pedidos/' +
+    encodeURIComponent(grupo) + '/excel">Descargar Excel</a> ' +
+    '<button type="button" class="secundario pequeno" data-reenviar-pedido="' +
+    esc(grupo) + '">Reenviar correo</button> ' +
+    '<button type="button" class="secundario pequeno" data-rpa-ok="' +
+    esc(grupo) + '">Marcar confirmado</button> ' +
+    '<button type="button" class="secundario pequeno" data-rpa-incidencia="' +
+    esc(grupo) + '">Marcar incidencia</button>';
+}
+
+function pintarSalud(salud) {
+  var categorias = [
+    ["pendientes_sin_enviar", "Pendientes sin enviar"],
+    ["con_error_correo", "Con error de correo"],
+    ["rebotados", "Rebotados"],
+    ["incidencias_rpa", "Incidencias RPA"],
+    ["sin_confirmacion_48h", "Sin confirmación +48 h"]
+  ];
+  document.getElementById("resumen-salud").innerHTML =
+    '<div class="salud-grid">' + categorias.map(function (c) {
+      var numero = (salud.resumen && salud.resumen[c[0]]) || 0;
+      return '<div class="salud-card' + (numero ? " con-incidencias" : "") + '">' +
+        '<div class="salud-numero">' + esc(numero) + "</div>" +
+        '<div class="salud-etiqueta">' + esc(c[1]) + "</div></div>";
+    }).join("") + "</div>";
+  // Pedidos afectados, sin repetir los que salen en varias categorías.
+  var vistos = {};
+  var afectados = [];
+  categorias.forEach(function (c) {
+    ((salud.pedidos && salud.pedidos[c[0]]) || []).forEach(function (p) {
+      var clave = p.grupo || p.referencia;
+      if (!vistos[clave]) {
+        vistos[clave] = true;
+        afectados.push({ categoria: c[1], pedido: p });
+      }
+    });
+  });
+  document.getElementById("lista-salud").innerHTML = afectados.length
+    ? afectados.map(function (a) {
+        var p = a.pedido;
+        return '<article class="pedido-card"><div class="cabecera"><div>' +
+          '<span class="codigo-pedido">' + esc(p.referencia) + "</span> " +
+          etiquetaEstado(p) +
+          '<div class="pedido-meta">Almacén ' + esc(p.almacen) + " · " +
+          esc(fechaBonita(p.fecha)) + " · " + esc(a.categoria) + "</div></div>" +
+          '<div class="acciones">' + accionesPedido(p.grupo) + "</div></div>" +
+          (p.email_error
+            ? '<div class="pedido-estado-desc">' + esc(p.email_error) + "</div>" : "") +
+          (p.rpa_detalle
+            ? '<div class="pedido-estado-desc">Detalle RPA: ' + esc(p.rpa_detalle) + "</div>" : "") +
+          "</article>";
+      }).join("")
+    : '<p class="salud-ok">Sin incidencias: todos los pedidos están ' +
+      "enviados o confirmados.</p>";
+}
+
 function pintarPedidos(pedidos) {
   var html = "<tr><th>Nº</th><th>Pedido</th><th>Fecha</th><th>Almacén</th><th>Material</th>" +
     "<th>Descripción</th><th>Proveedor</th><th>OB</th><th>Cantidad</th><th>Estado</th><th></th></tr>";
   var gruposVistos = {};
   html += pedidos.map(function (p) {
-    var grupo = p.grupo
-      ? '<span title="' + esc(p.grupo) + '">' + esc(String(p.grupo).slice(0, 8)) + "</span>"
-      : "—";
-    var estado = esc(p.estado);
-    if (p.estado === "enviado" && p.email_enviado_at) {
-      estado += "<br><small>" +
-        esc(String(p.email_enviado_at).replace("T", " ").slice(0, 16)) + "</small>";
+    var referencia = p.codigo_pedido
+      ? '<span class="codigo-pedido">' + esc(p.codigo_pedido) + "</span>"
+      : (p.grupo
+          ? '<span title="' + esc(p.grupo) + '">' + esc(String(p.grupo).slice(0, 8)) + "</span>"
+          : "—");
+    var estado = etiquetaEstado(p);
+    if (p.email_entregado_at) {
+      estado += "<br><small>Entregado " + esc(fechaBonita(p.email_entregado_at)) + "</small>";
+    } else if (p.email_enviado_at) {
+      estado += "<br><small>Enviado " + esc(fechaBonita(p.email_enviado_at)) + "</small>";
+    }
+    if (p.rpa_at) {
+      estado += "<br><small>RPA " + esc(fechaBonita(p.rpa_at)) + "</small>";
+    }
+    if (p.rpa_detalle) {
+      estado += '<br><small title="' + esc(p.rpa_detalle) + '">' +
+        esc(String(p.rpa_detalle).slice(0, 60)) + "</small>";
     } else if (p.email_error) {
       estado += '<br><span class="etiqueta-restringido" title="' + esc(p.email_error) +
         '">correo sin enviar</span>';
@@ -651,14 +961,10 @@ function pintarPedidos(pedidos) {
     var acciones = "";
     if (p.grupo && !gruposVistos[p.grupo]) {
       gruposVistos[p.grupo] = true;
-      acciones =
-        '<a class="boton secundario pequeno" href="/api/admin/pedidos/' +
-        encodeURIComponent(p.grupo) + '/excel">Descargar Excel</a> ' +
-        '<button type="button" class="secundario pequeno" data-reenviar-pedido="' +
-        esc(p.grupo) + '">Reenviar correo</button>';
+      acciones = accionesPedido(p.grupo);
     }
-    return "<tr><td>" + esc(p.id) + "</td><td>" + grupo + "</td><td>" +
-      esc(String(p.fecha).replace("T", " ").slice(0, 16)) +
+    return "<tr><td>" + esc(p.id) + "</td><td>" + referencia + "</td><td>" +
+      esc(fechaBonita(p.fecha)) +
       "</td><td>" + esc(p.almacen) + "</td><td>" + esc(p.codigo_material) + "</td><td>" +
       esc(p.descripcion) + "</td><td>" + esc(p.proveedor) + "</td><td>" + esc(p.ob_value) +
       "</td><td>" + esc(p.cantidad) + "</td><td>" + estado +
@@ -940,6 +1246,25 @@ document.getElementById("panel").addEventListener("click", async function (ev) {
       if (reenvio.correo_enviado) aviso(reenvio.mensaje);
       else mostrarErrores(divMensaje, [reenvio.mensaje]);
       await cargarPanel();
+    } else if (t.dataset.rpaOk || t.dataset.rpaIncidencia) {
+      var grupoRpa = t.dataset.rpaOk || t.dataset.rpaIncidencia;
+      var resultadoRpa = t.dataset.rpaOk ? "ok" : "incidencia";
+      var detalleRpa = window.prompt(
+        resultadoRpa === "ok"
+          ? "Detalle de la confirmación del RPA (opcional):"
+          : "Describe la incidencia que ha devuelto el RPA:",
+        ""
+      );
+      if (detalleRpa === null) return; // Cancelado: no se marca nada.
+      var marcado = await api(
+        "/api/admin/pedidos/" + encodeURIComponent(grupoRpa) + "/rpa",
+        {
+          method: "POST",
+          body: JSON.stringify({ resultado: resultadoRpa, detalle: detalleRpa })
+        }
+      );
+      aviso(marcado.mensaje);
+      await cargarPanel();
     } else if (t.dataset.editarMaterial) {
       var m = materiales.find(function (x) { return x.codigo === t.dataset.editarMaterial; });
       if (!m) return;
@@ -1029,7 +1354,7 @@ document.getElementById("salir").addEventListener("click", async function () {
 })();
 `;
 
-  return layout(`Panel de Administración - ${appName}`, body, script);
+  return layout(`Panel de Administración - ${appName}`, body, script, "Panel de administración");
 }
 
 // ---------------- Página de activación de contraseña ----------------
@@ -1083,5 +1408,5 @@ document.getElementById("form-setup").addEventListener("submit", async function 
 `
     : "";
 
-  return layout(`Crear tu contraseña - ${appName}`, body, script);
+  return layout(`Crear tu contraseña - ${appName}`, body, script, "Acceso de administradores");
 }
