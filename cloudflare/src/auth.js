@@ -1,4 +1,11 @@
-// Sesión de administradores y login opcional con Google (OIDC).
+// Sesión de almacén (página pública), sesión de administradores y login
+// opcional con Google (OIDC).
+//
+// El usuario de la página pública entra con su número de almacén y una
+// contraseña común a todos los almacenes (ver rutas /api/almacen/* en
+// index.js). Su sesión va en una cookie propia (almacen_session) con
+// payload { tipo: "almacen", codigo, exp } de 12 horas, para no mezclarla
+// con la de administrador: ninguna de las dos sirve para la otra.
 //
 // El método principal es correo y contraseña (ver passwords.js y las rutas
 // /auth/password-login y /auth/setup en index.js), que no necesita ningún
@@ -25,8 +32,10 @@
 import { normalizeEmail } from "./logic.js";
 
 export const SESSION_COOKIE = "session";
+export const WAREHOUSE_SESSION_COOKIE = "almacen_session";
 export const STATE_COOKIE = "oauth_state";
 export const SESSION_MAX_AGE = 7 * 24 * 60 * 60; // 7 días, en segundos
+export const WAREHOUSE_SESSION_MAX_AGE = 12 * 60 * 60; // 12 horas, en segundos
 const STATE_MAX_AGE = 10 * 60; // 10 minutos para completar el login
 
 const GOOGLE_AUTH_URL = "https://accounts.google.com/o/oauth2/v2/auth";
@@ -162,6 +171,57 @@ export async function sessionCookieHeader(email, env, sessionVersion = 0) {
     sessionVersion,
   );
   return cookieHeader(SESSION_COOKIE, value, SESSION_MAX_AGE);
+}
+
+// ---------- Sesión de almacén (página pública) ----------
+
+/** Crea el valor firmado de la cookie de sesión de un almacén. */
+export async function createWarehouseSessionValue(
+  codigo,
+  secret,
+  nowSeconds = Math.floor(Date.now() / 1000),
+) {
+  return signPayload(
+    {
+      tipo: "almacen",
+      codigo: String(codigo ?? "").trim(),
+      exp: nowSeconds + WAREHOUSE_SESSION_MAX_AGE,
+    },
+    secret,
+  );
+}
+
+/** Devuelve { codigo } si la sesión de almacén es válida y no caducó. */
+export async function verifyWarehouseSessionValue(
+  value,
+  secret,
+  nowSeconds = Math.floor(Date.now() / 1000),
+) {
+  const payload = await verifyPayload(value, secret, nowSeconds);
+  if (!payload || payload.tipo !== "almacen") return null;
+  if (typeof payload.codigo !== "string" || !/^\d{4}$/.test(payload.codigo)) return null;
+  return { codigo: payload.codigo };
+}
+
+/** Sesión de almacén actual { codigo }, o null si no hay sesión válida. */
+export async function getWarehouseSession(request, env) {
+  const cookies = parseCookies(request);
+  return verifyWarehouseSessionValue(cookies[WAREHOUSE_SESSION_COOKIE], env.SESSION_SECRET);
+}
+
+/** Cabecera Set-Cookie con una sesión de almacén nueva (12 horas). */
+export async function warehouseSessionCookieHeader(codigo, env) {
+  const value = await createWarehouseSessionValue(
+    codigo,
+    env.SESSION_SECRET,
+    Math.floor(Date.now() / 1000),
+  );
+  return cookieHeader(WAREHOUSE_SESSION_COOKIE, value, WAREHOUSE_SESSION_MAX_AGE);
+}
+
+/** Cabecera Set-Cookie que borra la sesión de almacén. */
+export function warehouseLogoutCookieHeader() {
+  return cookieHeader(WAREHOUSE_SESSION_COOKIE, "", 0);
 }
 
 /** ¿Está activado el login con Google? (botón y rutas /auth/login|callback) */
