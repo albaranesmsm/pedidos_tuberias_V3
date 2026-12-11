@@ -11,6 +11,10 @@
 
 export const PBKDF2_ITERATIONS = 50_000;
 export const MIN_PASSWORD_LENGTH = 10;
+// Contraseña común de almacenes: más corta que la de administrador porque
+// la comparte mucha gente y se teclea a menudo; el bloqueo tras 5 fallos
+// (intentos_almacen) compensa.
+export const MIN_WAREHOUSE_PASSWORD_LENGTH = 6;
 export const SETUP_TOKEN_TTL_MS = 7 * 24 * 60 * 60 * 1000; // 7 días
 export const MAX_FAILED_ATTEMPTS = 5;
 export const LOCKOUT_MS = 15 * 60 * 1000; // 15 minutos
@@ -38,6 +42,21 @@ export function timingSafeEqual(a, b) {
   let diff = 0;
   for (let i = 0; i < a.length; i++) diff |= a[i] ^ b[i];
   return diff === 0;
+}
+
+/**
+ * Comparación en tiempo constante de dos textos: se comparan sus SHA-256,
+ * así ni la longitud ni el primer carácter distinto filtran información.
+ * Se usa contra el secret WAREHOUSE_PASSWORD mientras el admin no haya
+ * guardado un hash en la tabla configuracion.
+ */
+export async function timingSafeEqualText(a, b) {
+  const encoder = new TextEncoder();
+  const [da, db] = await Promise.all([
+    crypto.subtle.digest("SHA-256", encoder.encode(String(a ?? ""))),
+    crypto.subtle.digest("SHA-256", encoder.encode(String(b ?? ""))),
+  ]);
+  return timingSafeEqual(new Uint8Array(da), new Uint8Array(db));
 }
 
 async function pbkdf2(password, salt, iterations) {
