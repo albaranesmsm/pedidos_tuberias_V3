@@ -362,6 +362,10 @@ function pintarMisPedidos(pedidos) {
     var detalleRpa = p.rpa_detalle
       ? '<div class="pedido-estado-desc">Detalle RPA: ' + esc(p.rpa_detalle) + "</div>"
       : "";
+    var oas = (p.oas && p.oas.length)
+      ? '<div class="pedido-estado-desc"><strong>OA: ' +
+        esc(p.oas.join(", ")) + "</strong></div>"
+      : "";
     var errorCorreo = p.estado_visible === "incidencia_correo" && p.email_error
       ? '<div class="pedido-estado-desc">' + esc(p.email_error) + "</div>"
       : "";
@@ -377,7 +381,7 @@ function pintarMisPedidos(pedidos) {
       " · " + esc(p.total_unidades) + " unidades</div></div>" +
       boton + "</div>" +
       '<div class="pedido-estado-desc">' + esc(p.estado_descripcion || "") + "</div>" +
-      detalleRpa + errorCorreo +
+      oas + detalleRpa + errorCorreo +
       '<div id="detalle-' + esc(p.referencia) + '"></div></article>';
   }).join("");
 }
@@ -409,11 +413,14 @@ document.getElementById("lista-mis-pedidos").addEventListener("click", async fun
   try {
     var datos = await api("/api/almacen/pedidos/" + encodeURIComponent(codigo));
     destino.innerHTML = '<div class="tabla"><table>' +
-      "<tr><th>Artículo</th><th>Descripción</th><th>Proveedor</th><th>OB</th><th>Cantidad</th></tr>" +
+      "<tr><th>Artículo</th><th>Descripción</th><th>Proveedor</th><th>OB</th>" +
+      "<th>Cantidad</th><th>OA</th><th>Resultado</th></tr>" +
       datos.pedido.lineas.map(function (l) {
         return "<tr><td>" + esc(l.codigo) + "</td><td>" + esc(l.descripcion) +
           "</td><td>" + esc(l.proveedor) + "</td><td>" + esc(l.ob) +
-          "</td><td>" + esc(l.cantidad) + "</td></tr>";
+          "</td><td>" + esc(l.cantidad) + "</td><td>" +
+          esc(l.oa || "—") + "</td><td>" + esc(l.resultado_rpa || "—") +
+          "</td></tr>";
       }).join("") + "</table></div>";
   } catch (err) {
     mostrarErrores(divMensaje, err.errores || ["No se ha podido cargar el detalle."]);
@@ -933,7 +940,8 @@ function pintarSalud(salud) {
 
 function pintarPedidos(pedidos) {
   var html = "<tr><th>Nº</th><th>Pedido</th><th>Fecha</th><th>Almacén</th><th>Material</th>" +
-    "<th>Descripción</th><th>Proveedor</th><th>OB</th><th>Cantidad</th><th>Estado</th><th></th></tr>";
+    "<th>Descripción</th><th>Proveedor</th><th>OB</th><th>Cantidad</th><th>OA</th>" +
+    "<th>Resultado</th><th>Estado</th><th></th></tr>";
   var gruposVistos = {};
   html += pedidos.map(function (p) {
     var referencia = p.codigo_pedido
@@ -967,7 +975,8 @@ function pintarPedidos(pedidos) {
       esc(fechaBonita(p.fecha)) +
       "</td><td>" + esc(p.almacen) + "</td><td>" + esc(p.codigo_material) + "</td><td>" +
       esc(p.descripcion) + "</td><td>" + esc(p.proveedor) + "</td><td>" + esc(p.ob_value) +
-      "</td><td>" + esc(p.cantidad) + "</td><td>" + estado +
+      "</td><td>" + esc(p.cantidad) + "</td><td>" + esc(p.oa || "—") +
+      "</td><td>" + esc(p.resultado_rpa || "—") + "</td><td>" + estado +
       '</td><td class="acciones">' + acciones + "</td></tr>";
   }).join("");
   document.getElementById("tabla-pedidos").innerHTML =
