@@ -70,6 +70,26 @@ const CSS = `
   .acciones { white-space: nowrap; }
   .cabecera { display: flex; flex-wrap: wrap; align-items: center;
               justify-content: space-between; gap: 8px; }
+  .login { max-width: 420px; margin: 24px auto; }
+  .login button { width: 100%; }
+  .articulo { display: flex; flex-wrap: wrap; align-items: center;
+              justify-content: space-between; gap: 8px 16px;
+              border-bottom: 1px solid #e1e8ef; padding: 12px 0; }
+  .articulo .datos { flex: 1 1 240px; min-width: 0; }
+  .articulo .descripcion { font-weight: 600; }
+  .articulo .detalle { color: #52616e; font-size: .92rem; margin-top: 2px; }
+  .articulo.seleccionado { background: #eef4fb; border-radius: 8px;
+                           padding-left: 8px; padding-right: 8px; }
+  .cantidad-control { display: flex; align-items: center; gap: 6px; flex: none; }
+  .cantidad-control button { margin-top: 0; padding: 8px 14px; }
+  .cantidad-control input { width: 96px; text-align: center; }
+  .resumen-bar { position: sticky; bottom: 0; display: flex; flex-wrap: wrap;
+                 align-items: center; justify-content: space-between; gap: 8px;
+                 background: #fff; border: 1px solid #d9e1e8; border-radius: 10px;
+                 padding: 12px 16px; margin-bottom: 16px;
+                 box-shadow: 0 -2px 10px rgba(28, 39, 51, .08); }
+  .resumen-bar button { margin-top: 0; }
+  .resumen-texto { font-weight: 600; }
 `;
 
 function layout(title, bodyHtml, script) {
@@ -121,102 +141,293 @@ ${script}
 }
 
 // ---------------- Página pública de petición ----------------
+//
+// Flujo: primero se entra con nº de almacén y la contraseña común; después
+// se eligen varios artículos con sus cantidades y se confirma el pedido
+// entero de una vez. El almacén nunca se manda en el pedido: sale de la
+// sesión (cookie) en el servidor.
 
 export function publicPage(appName) {
   const body = `
 <h1>${escapeHtml(appName)}</h1>
-<section>
-  <div id="mensaje"></div>
-  <label for="almacen">Almacén</label>
-  <select id="almacen"></select>
-  <label for="material">Material</label>
-  <select id="material"></select>
-  <div id="info" class="info oculto"></div>
-  <label for="cantidad">Cantidad</label>
-  <input id="cantidad" type="number" inputmode="numeric" min="1" step="1">
-  <div id="disclaimer" class="disclaimer oculto"></div>
-  <button id="confirmar" type="button">Confirmar pedido</button>
+
+<section id="entrar" class="login oculto">
+  <div id="mensaje-login"></div>
+  <form id="form-login-almacen">
+    <label for="login-almacen">Nº de almacén</label>
+    <input id="login-almacen" inputmode="numeric" autocomplete="username"
+           maxlength="4" pattern="[0-9]{4}" placeholder="4 cifras" required>
+    <label for="login-password">Contraseña</label>
+    <input id="login-password" type="password" autocomplete="current-password" required>
+    <button type="submit">Entrar</button>
+  </form>
 </section>
+
+<div id="pedido" class="oculto">
+  <section>
+    <div class="cabecera">
+      <h2 id="almacen-actual"></h2>
+      <button id="salir-almacen" type="button" class="secundario pequeno">
+        Salir / cambiar almacén</button>
+    </div>
+    <div id="mensaje"></div>
+    <div id="disclaimer" class="disclaimer oculto"></div>
+    <label for="buscar-articulo">Buscar artículo</label>
+    <input id="buscar-articulo" type="search"
+           placeholder="Por descripción o referencia">
+    <div id="lista-articulos"></div>
+  </section>
+  <div class="resumen-bar">
+    <span id="resumen" class="resumen-texto">Sin artículos seleccionados</span>
+    <button id="confirmar" type="button" disabled>Confirmar pedido</button>
+  </div>
+</div>
+
+<section id="exito" class="oculto">
+  <div class="exito"><strong>Pedido registrado.</strong>
+    <span id="exito-almacen"></span></div>
+  <div class="tabla"><table id="tabla-exito"></table></div>
+  <button id="otro-pedido" type="button">Hacer otro pedido</button>
+</section>
+
 <p><a href="/admin">Acceso administradores</a></p>`;
 
   const script = `
-var catalogo = { almacenes: [], materiales: [], disclaimer: "" };
-var selAlmacen = document.getElementById("almacen");
-var selMaterial = document.getElementById("material");
-var inputCantidad = document.getElementById("cantidad");
-var divInfo = document.getElementById("info");
+var catalogo = { almacen: null, materiales: [], disclaimer: "" };
+var cantidades = {}; // codigo -> cantidad elegida (>0 solo si cuenta)
 var divMensaje = document.getElementById("mensaje");
+var divMensajeLogin = document.getElementById("mensaje-login");
 
-function materialActual() {
-  return catalogo.materiales.find(function (m) { return m.codigo === selMaterial.value; }) || null;
+function normalizarTexto(texto) {
+  return String(texto || "").toLowerCase()
+    .normalize("NFD").replace(/[\\u0300-\\u036f]/g, "");
 }
 
-function pintarMateriales() {
-  var almacen = selAlmacen.value;
-  var disponibles = catalogo.materiales.filter(function (m) {
-    return m.almacenes.indexOf(almacen) !== -1;
+function mostrar(id) {
+  ["entrar", "pedido", "exito"].forEach(function (seccion) {
+    document.getElementById(seccion).className =
+      seccion === id ? (seccion === "entrar" ? "login" : "") : "oculto";
   });
-  selMaterial.innerHTML = disponibles.length
-    ? disponibles.map(function (m) {
-        return '<option value="' + esc(m.codigo) + '">' + esc(m.codigo) + " - " + esc(m.descripcion) + "</option>";
-      }).join("")
-    : '<option value="">Sin materiales para este almacén</option>';
-  pintarInfo();
 }
 
-function pintarInfo() {
-  var m = materialActual();
-  if (!m) { divInfo.className = "info oculto"; divInfo.innerHTML = ""; return; }
-  divInfo.className = "info";
-  divInfo.innerHTML =
-    "<strong>" + esc(m.descripcion) + "</strong><br>" +
-    "Proveedor: " + esc(m.proveedor) + "<br>" +
-    "Cantidad en múltiplos de " + esc(m.multiplo) + ", máximo " + esc(m.maximo) + ".";
-  inputCantidad.min = m.multiplo;
-  inputCantidad.max = m.maximo;
-  inputCantidad.step = m.multiplo;
-  if (!inputCantidad.value) inputCantidad.value = m.multiplo;
+function seleccionadas() {
+  return catalogo.materiales.filter(function (m) {
+    return Number(cantidades[m.codigo]) > 0;
+  });
 }
 
-selAlmacen.addEventListener("change", pintarMateriales);
-selMaterial.addEventListener("change", pintarInfo);
+function actualizarResumen() {
+  var elegidos = seleccionadas();
+  var unidades = elegidos.reduce(function (total, m) {
+    return total + Number(cantidades[m.codigo]);
+  }, 0);
+  document.getElementById("resumen").textContent = elegidos.length
+    ? elegidos.length + (elegidos.length === 1 ? " artículo" : " artículos") +
+      " · " + unidades + (unidades === 1 ? " unidad" : " unidades")
+    : "Sin artículos seleccionados";
+  document.getElementById("confirmar").disabled = elegidos.length === 0;
+}
+
+function pintarArticulos() {
+  var busqueda = normalizarTexto(
+    document.getElementById("buscar-articulo").value
+  ).trim();
+  var visibles = catalogo.materiales.filter(function (m) {
+    return !busqueda ||
+      normalizarTexto(m.codigo + " " + m.descripcion).indexOf(busqueda) !== -1;
+  });
+  var lista = document.getElementById("lista-articulos");
+  if (!catalogo.materiales.length) {
+    lista.innerHTML = "<p>Este almacén no tiene artículos disponibles.</p>";
+    return;
+  }
+  if (!visibles.length) {
+    lista.innerHTML = "<p>Ningún artículo coincide con la búsqueda.</p>";
+    return;
+  }
+  lista.innerHTML = visibles.map(function (m) {
+    var cantidad = Number(cantidades[m.codigo]) || 0;
+    return '<div class="articulo' + (cantidad > 0 ? " seleccionado" : "") +
+      '" data-articulo="' + esc(m.codigo) + '">' +
+      '<div class="datos"><div class="descripcion">' + esc(m.descripcion) + "</div>" +
+      '<div class="detalle">Ref: ' + esc(m.codigo) +
+      " · Proveedor: " + esc(m.proveedor) +
+      (m.ob ? " · OB: " + esc(m.ob) : "") + "<br>" +
+      "En múltiplos de " + esc(m.multiplo) + ", máximo " + esc(m.maximo) +
+      "</div></div>" +
+      '<div class="cantidad-control">' +
+      '<button type="button" class="secundario" data-restar="' + esc(m.codigo) +
+      '" aria-label="Quitar ' + esc(m.multiplo) + ' de ' + esc(m.descripcion) + '">−</button>' +
+      '<input type="number" inputmode="numeric" min="0" max="' + esc(m.maximo) +
+      '" step="' + esc(m.multiplo) + '" value="' + cantidad +
+      '" data-cantidad="' + esc(m.codigo) +
+      '" aria-label="Cantidad de ' + esc(m.descripcion) + '">' +
+      '<button type="button" class="secundario" data-sumar="' + esc(m.codigo) +
+      '" aria-label="Añadir ' + esc(m.multiplo) + ' de ' + esc(m.descripcion) + '">+</button>' +
+      "</div></div>";
+  }).join("");
+}
+
+function materialPorCodigo(codigo) {
+  return catalogo.materiales.find(function (m) { return m.codigo === codigo; });
+}
+
+function fijarCantidad(codigo, valor) {
+  var m = materialPorCodigo(codigo);
+  if (!m) return;
+  var cantidad = Math.round(Number(valor) || 0);
+  if (cantidad < 0) cantidad = 0;
+  if (cantidad > m.maximo) cantidad = m.maximo;
+  cantidades[codigo] = cantidad;
+  var input = document.querySelector('[data-cantidad="' + codigo + '"]');
+  if (input && Number(input.value) !== cantidad) input.value = cantidad;
+  var fila = document.querySelector('[data-articulo="' + codigo + '"]');
+  if (fila) fila.className = "articulo" + (cantidad > 0 ? " seleccionado" : "");
+  actualizarResumen();
+}
+
+document.getElementById("lista-articulos").addEventListener("click", function (ev) {
+  var sumar = ev.target.dataset.sumar;
+  var restar = ev.target.dataset.restar;
+  if (sumar) {
+    var m1 = materialPorCodigo(sumar);
+    fijarCantidad(sumar, (Number(cantidades[sumar]) || 0) + m1.multiplo);
+  } else if (restar) {
+    var m2 = materialPorCodigo(restar);
+    fijarCantidad(restar, (Number(cantidades[restar]) || 0) - m2.multiplo);
+  }
+});
+
+document.getElementById("lista-articulos").addEventListener("input", function (ev) {
+  var codigo = ev.target.dataset.cantidad;
+  if (!codigo) return;
+  // Mientras teclea no se corrige el valor; se valida al confirmar.
+  cantidades[codigo] = Number(ev.target.value) || 0;
+  var fila = document.querySelector('[data-articulo="' + codigo + '"]');
+  if (fila) {
+    fila.className = "articulo" + (cantidades[codigo] > 0 ? " seleccionado" : "");
+  }
+  actualizarResumen();
+});
+
+document.getElementById("buscar-articulo").addEventListener("input", pintarArticulos);
+
+function validarSeleccion() {
+  var errores = [];
+  seleccionadas().forEach(function (m) {
+    var cantidad = Number(cantidades[m.codigo]);
+    if (!Number.isInteger(cantidad)) {
+      errores.push(m.descripcion + " (" + m.codigo + "): la cantidad debe ser un número entero.");
+    } else if (cantidad > m.maximo) {
+      errores.push(m.descripcion + " (" + m.codigo + "): la cantidad máxima permitida es " + m.maximo + ".");
+    } else if (cantidad % m.multiplo !== 0) {
+      errores.push(m.descripcion + " (" + m.codigo + "): la cantidad debe ser múltiplo de " + m.multiplo + ".");
+    }
+  });
+  return errores;
+}
+
+async function cargarCatalogo() {
+  catalogo = await api("/api/catalog");
+  cantidades = {};
+  document.getElementById("almacen-actual").textContent =
+    "Almacén " + catalogo.almacen.codigo + " - " + catalogo.almacen.descripcion;
+  var d = document.getElementById("disclaimer");
+  if (catalogo.disclaimer) {
+    d.className = "disclaimer";
+    d.textContent = catalogo.disclaimer;
+  } else {
+    d.className = "disclaimer oculto";
+    d.textContent = "";
+  }
+  document.getElementById("buscar-articulo").value = "";
+  divMensaje.className = ""; divMensaje.innerHTML = "";
+  pintarArticulos();
+  actualizarResumen();
+  mostrar("pedido");
+}
+
+function volverAlLogin(mensaje) {
+  catalogo = { almacen: null, materiales: [], disclaimer: "" };
+  cantidades = {};
+  document.getElementById("login-password").value = "";
+  if (mensaje) mostrarErrores(divMensajeLogin, [mensaje]);
+  else { divMensajeLogin.className = ""; divMensajeLogin.innerHTML = ""; }
+  mostrar("entrar");
+}
+
+document.getElementById("form-login-almacen").addEventListener("submit", async function (ev) {
+  ev.preventDefault();
+  divMensajeLogin.className = ""; divMensajeLogin.innerHTML = "";
+  try {
+    await api("/api/almacen/login", {
+      method: "POST",
+      body: JSON.stringify({
+        almacen: document.getElementById("login-almacen").value.trim(),
+        password: document.getElementById("login-password").value
+      })
+    });
+    await cargarCatalogo();
+  } catch (err) {
+    mostrarErrores(divMensajeLogin, err.errores || ["No se ha podido entrar."]);
+  }
+});
+
+document.getElementById("salir-almacen").addEventListener("click", async function () {
+  try { await api("/api/almacen/logout", { method: "POST", body: "{}" }); } catch (e) {}
+  volverAlLogin("");
+});
 
 document.getElementById("confirmar").addEventListener("click", async function () {
   divMensaje.className = ""; divMensaje.innerHTML = "";
+  var errores = validarSeleccion();
+  if (errores.length) { mostrarErrores(divMensaje, errores); return; }
+  var boton = document.getElementById("confirmar");
+  boton.disabled = true;
   try {
     var datos = await api("/api/orders", {
       method: "POST",
       body: JSON.stringify({
-        almacen: selAlmacen.value,
-        codigo_material: selMaterial.value,
-        cantidad: Number(inputCantidad.value)
+        lineas: seleccionadas().map(function (m) {
+          return { codigo: m.codigo, cantidad: Number(cantidades[m.codigo]) };
+        })
       })
     });
-    divMensaje.className = "exito";
-    divMensaje.textContent = "Pedido registrado con el número " + datos.id + ". Gracias.";
+    document.getElementById("exito-almacen").textContent =
+      "Almacén " + datos.almacen + " - " + datos.descripcion + ".";
+    document.getElementById("tabla-exito").innerHTML =
+      "<tr><th>Artículo</th><th>Descripción</th><th>Cantidad</th></tr>" +
+      datos.lineas.map(function (l) {
+        return "<tr><td>" + esc(l.codigo) + "</td><td>" + esc(l.descripcion) +
+          "</td><td>" + esc(l.cantidad) + "</td></tr>";
+      }).join("");
+    cantidades = {};
+    mostrar("exito");
   } catch (err) {
+    if (err.status === 401) {
+      volverAlLogin("Tu sesión ha caducado. Vuelve a entrar.");
+      return;
+    }
     mostrarErrores(divMensaje, err.errores || ["No se ha podido registrar el pedido."]);
+    actualizarResumen();
   }
 });
 
-(async function cargar() {
+document.getElementById("otro-pedido").addEventListener("click", async function () {
   try {
-    catalogo = await api("/api/catalog");
+    await cargarCatalogo();
   } catch (err) {
-    mostrarErrores(divMensaje, err.errores || ["No se ha podido cargar el catálogo."]);
-    return;
+    volverAlLogin("Tu sesión ha caducado. Vuelve a entrar.");
   }
-  selAlmacen.innerHTML = catalogo.almacenes.length
-    ? catalogo.almacenes.map(function (a) {
-        return '<option value="' + esc(a.codigo) + '">' + esc(a.codigo) + " - " + esc(a.descripcion) + "</option>";
-      }).join("")
-    : '<option value="">Todavía no hay almacenes configurados</option>';
-  if (catalogo.disclaimer) {
-    var d = document.getElementById("disclaimer");
-    d.className = "disclaimer";
-    d.textContent = catalogo.disclaimer;
+});
+
+(async function iniciar() {
+  try {
+    await api("/api/almacen/sesion");
+    await cargarCatalogo();
+  } catch (err) {
+    volverAlLogin("");
   }
-  pintarMateriales();
 })();
 `;
 
@@ -317,6 +528,25 @@ export function adminPage(appName, { googleEnabled = false } = {}) {
     </form>
   </section>
 
+  <section>
+    <h2>Contraseña de almacenes</h2>
+    <p>Es la contraseña común con la que entra cada almacén en la página
+       de petición (con su número de almacén). Al cambiarla, la anterior
+       deja de funcionar al momento para entrar; las sesiones de almacén
+       ya abiertas siguen hasta que caduquen (12 horas).</p>
+    <form id="form-almacen-password">
+      <div class="fila">
+        <div><label for="ap-password">Contraseña nueva</label>
+          <input id="ap-password" type="password" autocomplete="new-password"
+                 minlength="6" required></div>
+        <div><label for="ap-password2">Repite la contraseña</label>
+          <input id="ap-password2" type="password" autocomplete="new-password"
+                 minlength="6" required></div>
+      </div>
+      <button type="submit">Cambiar contraseña de almacenes</button>
+    </form>
+  </section>
+
   <section id="seccion-admins" class="oculto">
     <h2>Administradores</h2>
     <form id="form-admin">
@@ -382,10 +612,14 @@ async function cargarPanel() {
 }
 
 function pintarPedidos(pedidos) {
-  var html = "<tr><th>Nº</th><th>Fecha</th><th>Almacén</th><th>Material</th>" +
+  var html = "<tr><th>Nº</th><th>Pedido</th><th>Fecha</th><th>Almacén</th><th>Material</th>" +
     "<th>Descripción</th><th>Proveedor</th><th>OB</th><th>Cantidad</th><th>Estado</th></tr>";
   html += pedidos.map(function (p) {
-    return "<tr><td>" + esc(p.id) + "</td><td>" + esc(String(p.fecha).replace("T", " ").slice(0, 16)) +
+    var grupo = p.grupo
+      ? '<span title="' + esc(p.grupo) + '">' + esc(String(p.grupo).slice(0, 8)) + "</span>"
+      : "—";
+    return "<tr><td>" + esc(p.id) + "</td><td>" + grupo + "</td><td>" +
+      esc(String(p.fecha).replace("T", " ").slice(0, 16)) +
       "</td><td>" + esc(p.almacen) + "</td><td>" + esc(p.codigo_material) + "</td><td>" +
       esc(p.descripcion) + "</td><td>" + esc(p.proveedor) + "</td><td>" + esc(p.ob_value) +
       "</td><td>" + esc(p.cantidad) + "</td><td>" + esc(p.estado) + "</td></tr>";
@@ -582,6 +816,21 @@ document.getElementById("form-disclaimer").addEventListener("submit", async func
       body: JSON.stringify({ texto: document.getElementById("d-texto").value })
     });
     aviso("Disclaimer guardado.");
+  } catch (err) { fallo(err); }
+});
+
+document.getElementById("form-almacen-password").addEventListener("submit", async function (ev) {
+  ev.preventDefault();
+  try {
+    await api("/api/admin/almacen-password", {
+      method: "POST",
+      body: JSON.stringify({
+        password: document.getElementById("ap-password").value,
+        password_confirm: document.getElementById("ap-password2").value
+      })
+    });
+    aviso("Contraseña de almacenes cambiada.");
+    document.getElementById("form-almacen-password").reset();
   } catch (err) { fallo(err); }
 });
 
