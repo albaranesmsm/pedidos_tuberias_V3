@@ -12,6 +12,9 @@ function crearDbFalsa() {
     direcciones: [
       { codigo: "1234", descripcion: "Almacén central" },
       { codigo: "5678", descripcion: "Otro almacén" },
+      // Almacén de la lista especial del antiguo app.py (reglas de
+      // proveedor/OB por almacén).
+      { codigo: "8005", descripcion: "Almacén especial" },
     ],
     materiales: [
       {
@@ -30,12 +33,30 @@ function crearDbFalsa() {
         codigo: "DEF456", descripcion: "Segundo material", proveedor: "Proveedor SA",
         ob_value: "OB-1", multiplo: 10, maximo: 100, bloqueado: 0,
       },
+      // Artículos reales del antiguo app.py para probar las reglas:
+      // con cambio, sin cambio y químico de otro proveedor.
+      {
+        codigo: "1600051", descripcion: "PYTHON A2 Inund 2 P", proveedor: "13161",
+        ob_value: "14001931", multiplo: 25, maximo: 500, bloqueado: 0,
+      },
+      {
+        codigo: "1600043", descripcion: "TUB DESAG PVC//PVC", proveedor: "13161",
+        ob_value: "14001931", multiplo: 50, maximo: 1500, bloqueado: 0,
+      },
+      {
+        codigo: "0400153", descripcion: "DINFEX Antialgas", proveedor: "10381",
+        ob_value: "31005896", multiplo: 10, maximo: 300, bloqueado: 0,
+      },
     ],
     materiales_almacenes: [
       { codigo_material: "ABC123", almacen: "1234" },
       { codigo_material: "BLOQ1", almacen: "1234" },
       { codigo_material: "DEF456", almacen: "1234" },
       { codigo_material: "XYZ789", almacen: "5678" },
+      { codigo_material: "1600051", almacen: "1234" },
+      { codigo_material: "1600051", almacen: "8005" },
+      { codigo_material: "1600043", almacen: "8005" },
+      { codigo_material: "0400153", almacen: "8005" },
     ],
     configuracion: [],
     intentos_almacen: [],
@@ -132,6 +153,11 @@ function crearDbFalsa() {
       const ultimo = tablas.disclaimers[tablas.disclaimers.length - 1];
       return { first: ultimo ? { id: ultimo.id } : null };
     }
+    if (s.startsWith("SELECT * FROM pedidos WHERE grupo")) {
+      return {
+        all: tablas.pedidos.filter((p) => p.grupo === args[0]),
+      };
+    }
     if (s.startsWith("SELECT * FROM pedidos")) {
       return { all: [...tablas.pedidos].reverse().slice(0, args[0]) };
     }
@@ -141,8 +167,25 @@ function crearDbFalsa() {
         id, fecha: args[0], almacen: args[1], codigo_material: args[2],
         descripcion: args[3], proveedor: args[4], ob_value: args[5],
         cantidad: args[6], grupo: args[7] ?? null, estado: "pendiente",
+        email_enviado_at: null, email_error: null,
       });
       return { run: { meta: { last_row_id: id } } };
+    }
+    if (s.startsWith("UPDATE pedidos SET")) {
+      const grupo = args[args.length - 1];
+      const asignaciones = s
+        .slice("UPDATE pedidos SET ".length, s.lastIndexOf(" WHERE grupo = ?"))
+        .split(", ");
+      for (const pedido of tablas.pedidos.filter((p) => p.grupo === grupo)) {
+        let i = 0;
+        for (const asignacion of asignaciones) {
+          const [columna, valor] = asignacion.split(" = ");
+          if (valor === "?") pedido[columna] = args[i++];
+          else if (valor === "NULL") pedido[columna] = null;
+          else pedido[columna] = valor.replace(/^'|'$/g, "");
+        }
+      }
+      return { run: { meta: {} } };
     }
     if (s.startsWith("SELECT * FROM admins WHERE email")) {
       return { first: tablas.admins.find((a) => a.email === args[0]) ?? null };
@@ -446,7 +489,10 @@ test("GET /api/catalog exige sesión y solo trae lo permitido para ese almacén"
   const datos = await res.json();
   assert.deepEqual(datos.almacen, { codigo: "1234", descripcion: "Almacén central" });
   // Sin el bloqueado y sin el que solo puede pedir el otro almacén.
-  assert.deepEqual(datos.materiales.map((m) => m.codigo), ["ABC123", "DEF456"]);
+  assert.deepEqual(
+    datos.materiales.map((m) => m.codigo),
+    ["ABC123", "DEF456", "1600051"],
+  );
   assert.equal(datos.materiales[0].ob, "OB-1");
   assert.equal(datos.materiales[0].multiplo, 5);
   assert.equal(datos.disclaimer, "Texto de aviso");
@@ -1058,4 +1104,316 @@ test("la página admin muestra correo y contraseña; Google solo si se activa", 
   delete env.AUTH_GOOGLE_ENABLED;
   const loginGoogle = await handleRequest(peticion("/auth/login"), env);
   assert.equal(loginGoogle.status, 404);
+});
+
+// ---------- Reglas de proveedor/OB, Excel y correo del pedido ----------
+
+async function conFetchSimulado(fetchFn, fn) {
+  const original = globalThis.fetch;
+  globalThis.fetch = fetchFn;
+  try {
+    return await fn();
+  } finally {
+    globalThis.fetch = original;
+  }
+}
+
+test("el catálogo muestra proveedor/OB efectivos según el almacén", async () => {
+  const env = crearEnv();
+
+  const cookieEspecial = await loginAlmacen(env, "8005");
+  const especial = await (
+    await handleRequest(peticion("/api/catalog", { cookie: cookieEspecial }), env)
+  ).json();
+  const porCodigo = Object.fromEntries(
+    especial.materiales.map((m) => [m.codigo, m]),
+  );
+  // Con cambio en almacén especial: proveedor y OB especiales.
+  assert.equal(porCodigo["1600051"].proveedor, "564689");
+  assert.equal(porCodigo["1600051"].ob, "14002291");
+  // Sin cambio: se queda como está.
+  assert.equal(porCodigo["1600043"].proveedor, "13161");
+  assert.equal(porCodigo["1600043"].ob, "14001931");
+  // Químico de otro proveedor: no cambia.
+  assert.equal(porCodigo["0400153"].proveedor, "10381");
+  assert.equal(porCodigo["0400153"].ob, "31005896");
+
+  const cookieNormal = await loginAlmacen(env, "1234");
+  const normal = await (
+    await handleRequest(peticion("/api/catalog", { cookie: cookieNormal }), env)
+  ).json();
+  const articulo = normal.materiales.find((m) => m.codigo === "1600051");
+  assert.equal(articulo.proveedor, "13161");
+  assert.equal(articulo.ob, "14001931");
+});
+
+test("pedido sin correo configurado: pendiente con motivo y valores finales guardados", async () => {
+  const env = crearEnv(); // sin BREVO_API_KEY ni EMAIL_FROM
+  const cookie = await loginAlmacen(env, "8005");
+  const res = await handleRequest(
+    peticion("/api/orders", {
+      method: "POST",
+      cookie,
+      body: {
+        lineas: [
+          { codigo: "1600051", cantidad: 25 },
+          { codigo: "1600043", cantidad: 50 },
+        ],
+      },
+    }),
+    env,
+  );
+  assert.equal(res.status, 201);
+  const datos = await res.json();
+  assert.equal(datos.estado, "pendiente");
+  assert.equal(datos.correo_enviado, false);
+  assert.match(datos.mensaje, /queda pendiente/);
+  assert.doesNotMatch(datos.mensaje, /Brevo|sin_configurar/);
+  assert.deepEqual(
+    datos.lineas.map((l) => [l.codigo, l.proveedor, l.ob]),
+    [
+      ["1600051", "564689", "14002291"],
+      ["1600043", "13161", "14001931"],
+    ],
+  );
+  assert.ok(
+    env.DB.tablas.pedidos.every(
+      (p) => p.estado === "pendiente" && p.email_error === "sin_configurar",
+    ),
+  );
+  assert.equal(env.DB.tablas.pedidos[0].proveedor, "564689");
+  assert.equal(env.DB.tablas.pedidos[0].ob_value, "14002291");
+});
+
+test("pedido con correo configurado: se envía el Excel y queda enviado", async () => {
+  const env = crearEnv();
+  env.BREVO_API_KEY = "clave-de-prueba";
+  env.EMAIL_FROM = "pedidos@example.com";
+  const cookie = await loginAlmacen(env, "8005");
+
+  let llamada;
+  const datos = await conFetchSimulado(
+    async (url, opciones) => {
+      llamada = { url, opciones };
+      return new Response(JSON.stringify({ messageId: "<x@brevo>" }), {
+        status: 201,
+      });
+    },
+    async () => {
+      const res = await handleRequest(
+        peticion("/api/orders", {
+          method: "POST",
+          cookie,
+          body: { lineas: [{ codigo: "1600051", cantidad: 50 }] },
+        }),
+        env,
+      );
+      assert.equal(res.status, 201);
+      return res.json();
+    },
+  );
+
+  assert.equal(datos.estado, "enviado");
+  assert.equal(datos.correo_enviado, true);
+  assert.match(datos.mensaje, /enviado por correo/);
+  const pedido = env.DB.tablas.pedidos[0];
+  assert.equal(pedido.estado, "enviado");
+  assert.ok(pedido.email_enviado_at);
+  assert.equal(pedido.email_error, null);
+
+  assert.equal(llamada.url, "https://api.brevo.com/v3/smtp/email");
+  const cuerpo = JSON.parse(llamada.opciones.body);
+  assert.deepEqual(cuerpo.to, [{ email: "dvictoresg@mahou-sanmiguel.com" }]);
+  assert.match(
+    cuerpo.subject,
+    /Pedido de materiales almacén 8005 - Almacén especial/,
+  );
+  assert.match(cuerpo.attachment[0].name, /^TubQuim_8005_\d{4}-\d{2}-\d{2}\.xlsx$/);
+  const adjunto = Buffer.from(cuerpo.attachment[0].content, "base64");
+  assert.deepEqual([...adjunto.slice(0, 2)], [0x50, 0x4b]); // ZIP/XLSX
+  assert.ok(adjunto.includes(Buffer.from("564689")));
+  assert.ok(adjunto.includes(Buffer.from("14002291")));
+});
+
+test("si Brevo falla, el pedido queda pendiente con el motivo guardado", async () => {
+  const env = crearEnv();
+  env.BREVO_API_KEY = "clave-de-prueba";
+  env.EMAIL_FROM = "pedidos@example.com";
+  const cookie = await loginAlmacen(env, "1234");
+
+  const datos = await conFetchSimulado(
+    async () => new Response('{"message":"error interno"}', { status: 500 }),
+    async () => {
+      const res = await handleRequest(
+        peticion("/api/orders", {
+          method: "POST",
+          cookie,
+          body: { lineas: [{ codigo: "ABC123", cantidad: 10 }] },
+        }),
+        env,
+      );
+      assert.equal(res.status, 201);
+      return res.json();
+    },
+  );
+  assert.equal(datos.estado, "pendiente");
+  assert.equal(datos.correo_enviado, false);
+  assert.doesNotMatch(datos.mensaje, /500|Brevo/);
+  assert.match(env.DB.tablas.pedidos[0].email_error, /^http_500/);
+});
+
+test("admin: destinatario configurable, reenvío y descarga del Excel", async () => {
+  const env = crearEnv();
+  env.EMAIL_TO = "variable@example.com";
+  // Pedido pendiente: todavía sin correo configurado.
+  const cookieAlmacen = await loginAlmacen(env, "8005");
+  const creado = await (
+    await handleRequest(
+      peticion("/api/orders", {
+        method: "POST",
+        cookie: cookieAlmacen,
+        body: { lineas: [{ codigo: "1600051", cantidad: 25 }] },
+      }),
+      env,
+    )
+  ).json();
+  assert.equal(creado.estado, "pendiente");
+
+  const cookieAdmin = await cookieSesion("admin@example.com");
+
+  // Sin sesión de admin no hay reenvío ni descarga.
+  for (const ruta of [
+    `/api/admin/pedidos/${creado.grupo}/reenviar`,
+    `/api/admin/pedidos/${creado.grupo}/excel`,
+    "/api/admin/correo-destinatario",
+  ]) {
+    const res = await handleRequest(
+      peticion(ruta, { method: ruta.endsWith("reenviar") ? "POST" : "GET", body: ruta.endsWith("reenviar") ? {} : undefined }),
+      env,
+    );
+    assert.equal(res.status, 401, ruta);
+  }
+
+  // Destinatario: primero manda la variable EMAIL_TO…
+  let datos = await (
+    await handleRequest(
+      peticion("/api/admin/correo-destinatario", { cookie: cookieAdmin }),
+      env,
+    )
+  ).json();
+  assert.deepEqual(datos, { email_to: "variable@example.com", origen: "variable" });
+
+  // …un correo no válido se rechaza…
+  const invalido = await handleRequest(
+    peticion("/api/admin/correo-destinatario", {
+      method: "POST",
+      cookie: cookieAdmin,
+      body: { email_to: "esto-no-es-un-correo" },
+    }),
+    env,
+  );
+  assert.equal(invalido.status, 400);
+
+  // …y el guardado en el panel manda sobre la variable.
+  datos = await (
+    await handleRequest(
+      peticion("/api/admin/correo-destinatario", {
+        method: "POST",
+        cookie: cookieAdmin,
+        body: { email_to: "Panel@Example.com" },
+      }),
+      env,
+    )
+  ).json();
+  assert.deepEqual(datos, { ok: true, email_to: "panel@example.com", origen: "panel" });
+
+  // Reenvío sin configurar: sigue pendiente y lo explica.
+  datos = await (
+    await handleRequest(
+      peticion(`/api/admin/pedidos/${creado.grupo}/reenviar`, {
+        method: "POST",
+        cookie: cookieAdmin,
+        body: {},
+      }),
+      env,
+    )
+  ).json();
+  assert.equal(datos.correo_enviado, false);
+  assert.equal(datos.estado, "pendiente");
+  assert.match(datos.mensaje, /no está configurado/);
+
+  // Con Brevo configurado, el reenvío sale al destinatario del panel.
+  env.BREVO_API_KEY = "clave-de-prueba";
+  env.EMAIL_FROM = "pedidos@example.com";
+  let destino;
+  datos = await conFetchSimulado(
+    async (url, opciones) => {
+      destino = JSON.parse(opciones.body).to[0].email;
+      return new Response("{}", { status: 201 });
+    },
+    async () =>
+      (
+        await handleRequest(
+          peticion(`/api/admin/pedidos/${creado.grupo}/reenviar`, {
+            method: "POST",
+            cookie: cookieAdmin,
+            body: {},
+          }),
+          env,
+        )
+      ).json(),
+  );
+  assert.equal(destino, "panel@example.com");
+  assert.equal(datos.correo_enviado, true);
+  assert.equal(datos.estado, "enviado");
+  assert.equal(env.DB.tablas.pedidos[0].estado, "enviado");
+  assert.ok(env.DB.tablas.pedidos[0].email_enviado_at);
+  assert.equal(env.DB.tablas.pedidos[0].email_error, null);
+
+  // Descarga del Excel del grupo, con los valores finales guardados.
+  const descarga = await handleRequest(
+    peticion(`/api/admin/pedidos/${creado.grupo}/excel`, { cookie: cookieAdmin }),
+    env,
+  );
+  assert.equal(descarga.status, 200);
+  assert.match(descarga.headers.get("Content-Type"), /spreadsheetml\.sheet/);
+  assert.match(
+    descarga.headers.get("Content-Disposition"),
+    /attachment; filename="TubQuim_8005_\d{4}-\d{2}-\d{2}\.xlsx"/,
+  );
+  const bytes = Buffer.from(await descarga.arrayBuffer());
+  assert.deepEqual([...bytes.slice(0, 2)], [0x50, 0x4b]);
+  assert.ok(bytes.includes(Buffer.from("564689")));
+  assert.ok(bytes.includes(Buffer.from("00004014")));
+
+  // Grupo inexistente: 404 en reenvío y descarga.
+  for (const [metodo, ruta] of [
+    ["POST", "/api/admin/pedidos/no-existe/reenviar"],
+    ["GET", "/api/admin/pedidos/no-existe/excel"],
+  ]) {
+    const res = await handleRequest(
+      peticion(ruta, {
+        method: metodo,
+        cookie: cookieAdmin,
+        body: metodo === "POST" ? {} : undefined,
+      }),
+      env,
+    );
+    assert.equal(res.status, 404, ruta);
+  }
+});
+
+test("destinatario por defecto si no hay variable ni ajuste del panel", async () => {
+  const env = crearEnv();
+  const cookieAdmin = await cookieSesion("admin@example.com");
+  const datos = await (
+    await handleRequest(
+      peticion("/api/admin/correo-destinatario", { cookie: cookieAdmin }),
+      env,
+    )
+  ).json();
+  assert.deepEqual(datos, {
+    email_to: "dvictoresg@mahou-sanmiguel.com",
+    origen: "defecto",
+  });
 });
