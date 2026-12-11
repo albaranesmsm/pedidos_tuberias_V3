@@ -32,11 +32,20 @@ export function bytesABase64(bytes) {
   return btoa(binario);
 }
 
-/** Asunto y cuerpo del correo, con el resumen de líneas del pedido. */
+/**
+ * Asunto y cuerpo del correo, con el resumen de líneas del pedido.
+ * El código de pedido (MSM-AAAAMMDD-AAAA-NNNN) va en el asunto y en el
+ * cuerpo para trazabilidad: es la referencia que el RPA de la
+ * compañía debe devolver en su correo de confirmación. En pedidos
+ * antiguos sin código se mantiene el asunto de siempre.
+ */
 export function componerCorreoPedido(pedido) {
-  const asunto =
-    `Pedido de materiales almacén ${pedido.almacen}` +
-    (pedido.descripcion ? ` - ${pedido.descripcion}` : "");
+  const codigo = pedido.codigo_pedido ? String(pedido.codigo_pedido) : "";
+  const asunto = codigo
+    ? `Pedido ${codigo} · Almacén ${pedido.almacen}` +
+      (pedido.descripcion ? ` - ${pedido.descripcion}` : "")
+    : `Pedido de materiales almacén ${pedido.almacen}` +
+      (pedido.descripcion ? ` - ${pedido.descripcion}` : "");
   const lineas = pedido.lineas.map(
     (l) =>
       `- ${l.codigo} · ${l.descripcion} · cantidad ${l.cantidad}` +
@@ -46,11 +55,21 @@ export function componerCorreoPedido(pedido) {
     `Nuevo pedido de materiales del almacén ${pedido.almacen}` +
       (pedido.descripcion ? ` - ${pedido.descripcion}` : "") +
       ".",
+    ...(codigo ? ["", `Código de pedido: ${codigo}`] : []),
     "",
     "Artículos pedidos:",
     ...lineas,
     "",
-    "Se adjunta el Excel del pedido con el formato habitual.",
+    "Se adjunta el Excel del pedido con el formato habitual" +
+      (codigo ? ` y el código de pedido ${codigo} en la última columna.` : "."),
+    ...(codigo
+      ? [
+          "",
+          `Para confirmar la ejecución, por favor responded indicando el ` +
+            `código de pedido ${codigo} y si la orden se ejecutó ` +
+            `correctamente o hubo alguna incidencia.`,
+        ]
+      : []),
   ].join("\n");
   return { asunto, cuerpo };
 }
