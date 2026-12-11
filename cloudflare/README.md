@@ -13,6 +13,13 @@ gratuito, como alternativa a Streamlit. La versión de Streamlit (`app.py` y
   contraseña**. Solo entran los correos que estén en la lista de
   administradores, cada uno con su contraseña. No hace falta ninguna
   cuenta de Google ni credenciales externas.
+- Al confirmarse un pedido se genera el **Excel del pedido** con el
+  formato del antiguo `app.py` de `pedidos-materiales.v2` y se envía
+  por **correo con el Excel adjunto** (vía Brevo, ver «Correo de los
+  pedidos» más abajo). Si el correo sale, el pedido queda como
+  **enviado**; si el correo no está configurado o el envío falla,
+  queda como **pendiente** y un administrador puede reenviarlo o
+  descargar el Excel desde el panel.
 - La dirección de la app será algo como
   `https://pedidos-tuberias.<tu-subdominio>.workers.dev`. El dominio
   `workers.dev` es **gratis** y no hace falta comprar ningún dominio.
@@ -70,10 +77,12 @@ La opción B usa comandos en tu ordenador.
 
 Las tablas se crean con los archivos de `migrations/`:
 `0001_init.sql` (materiales, almacenes, pedidos, administradores),
-`0002_password_login.sql` (contraseñas y enlaces de activación) y
+`0002_password_login.sql` (contraseñas y enlaces de activación),
 `0003_almacen_login.sql` (login de almacén: tabla `configuracion`,
 contador de intentos y columna `grupo` en pedidos para agrupar las
-líneas de un mismo pedido).
+líneas de un mismo pedido) y `0004_correo_pedidos.sql` (columnas
+`email_enviado_at` y `email_error` en pedidos para el envío por
+correo).
 
 - **Con comandos** (opción B): dentro de esta carpeta, ejecuta
   `npx wrangler d1 migrations apply pedidos-tuberias --remote`
@@ -82,11 +91,11 @@ líneas de un mismo pedido).
 - **Sin comandos**: en el panel, abre tu base D1 → pestaña **Console**,
   pega el contenido de cada archivo de `migrations/` en orden y ejecútalo.
 
-Si la base ya existía con las migraciones 0001 y 0002 aplicadas, solo
-falta aplicar la 0003. Ojo: la 0003 se aplica **una sola vez** (su
-`ALTER TABLE pedidos ADD COLUMN grupo` fallaría si se repite). Con
-`wrangler d1 migrations apply` no hay problema: wrangler recuerda qué
-migraciones ya aplicó y no las repite.
+Si la base ya existía con las migraciones 0001 a 0003 aplicadas, solo
+falta aplicar la 0004. Ojo: la 0003 y la 0004 se aplican **una sola
+vez** (sus `ALTER TABLE pedidos ADD COLUMN ...` fallarían si se
+repiten). Con `wrangler d1 migrations apply` no hay problema:
+wrangler recuerda qué migraciones ya aplicó y no las repite.
 
 La base empieza vacía: al entrar al panel crearás primero los almacenes y
 después los materiales. Los datos de la versión Streamlit no se copian solos.
@@ -104,8 +113,11 @@ Settings → Variables and Secrets**. Añade como **Secret** (cifrado):
 Con comandos sería `npx wrangler secret put SESSION_SECRET` y
 `npx wrangler secret put WAREHOUSE_PASSWORD`.
 
-Eso es todo: el login de administradores con correo y contraseña no
-necesita más secrets.
+Eso es todo para entrar: el login de administradores con correo y
+contraseña no necesita más secrets. Para que los pedidos se envíen
+por correo hacen falta además las variables de la sección «Correo de
+los pedidos» (`BREVO_API_KEY` como secret y `EMAIL_FROM`); sin ellas
+los pedidos se registran igual y quedan en estado **pendiente**.
 
 ## Paso 5. Desplegar la app
 
@@ -196,6 +208,68 @@ así que tu enlace de activación inicial se genera a mano una sola vez:
 También puedes restablecer tu propia contraseña desde tu fila: copia el
 enlace que se muestra y ábrelo, porque tu sesión actual se cerrará.
 
+## Correo de los pedidos, Excel y reglas de proveedor/OB
+
+Es la funcionalidad del antiguo `app.py` de `pedidos-materiales.v2`,
+recuperada en el Worker:
+
+**Reglas de proveedor y OB por almacén** (`src/reglas.js`). Cada
+artículo guarda su proveedor y su OB por defecto en la tabla de
+materiales. Al pedir:
+
+- Si el proveedor por defecto es `13161`, el artículo no está en la
+  lista de artículos sin cambio (`1600911`, `1602852`, `1600043`,
+  `1600055`, `1600053`, `1602086`, `1600050`) y el almacén es uno de
+  los especiales (`8005`, `8021`, `8720`, `8722`, `8753`, `8793`,
+  `8795`, `8796`, `8798`, `8801`), el proveedor pasa a ser `564689`.
+- Si el proveedor final es `564689` y el OB es `14001931`, el OB pasa
+  a ser `14002291`.
+
+El catálogo que ve cada almacén ya muestra el proveedor y el OB
+efectivos para él, y el pedido guarda esos valores finales.
+
+**Excel del pedido** (`src/excel.js`, sin dependencias). Hoja
+«Pedido» protegida con contraseña, archivo
+`TubQuim_{almacen}_{fecha}.xlsx` y columnas del antiguo:
+`Fecha solicitud | OB | Comprador | LM aux | Cód Prov | Proveedor |
+Suc/planta | Dir entr | Nº artículo | Descripción | Autorizar cant`,
+con `Comprador=2668838`, `LM aux=00004014` (texto, con sus ceros),
+`Suc/planta=8040`, `Proveedor` vacío y la fecha como fecha de Excel
+con formato `yyyy-mm-dd`. La contraseña de la hoja es la del antiguo
+`app.py`; se puede cambiar con la variable `EXCEL_PASSWORD` del
+Worker (si se pone vacía, la hoja va sin proteger).
+
+**Envío por correo** (`src/correo.js`, API de Brevo). Al confirmarse
+el pedido se envía un correo con el Excel adjunto, asunto «Pedido de
+materiales almacén {codigo} - {descripcion}» y el resumen de líneas
+en el cuerpo. Variables del Worker:
+
+| Nombre | Tipo | Valor |
+| --- | --- | --- |
+| `BREVO_API_KEY` | Secret | Clave de API de tu cuenta de Brevo. |
+| `EMAIL_FROM` | Variable | Correo remitente, verificado como remitente en Brevo. |
+| `EMAIL_FROM_NAME` | Variable | Nombre del remitente (por defecto «Petición de Materiales»). |
+| `EMAIL_TO` | Variable | Destinatario por defecto. Si no se pone, los pedidos van a `dvictoresg@mahou-sanmiguel.com`. |
+| `EXCEL_PASSWORD` | Variable | Contraseña de protección de la hoja del Excel (opcional; vacía = sin protección). |
+
+El destinatario también se puede cambiar desde el panel (sección
+**Correo de pedidos**); el guardado ahí manda sobre `EMAIL_TO`.
+
+**Estados del pedido.** Al registrarse queda **pendiente**; si Brevo
+acepta el correo pasa a **enviado** y se guarda la fecha de envío
+(`email_enviado_at`). Si el correo no está configurado o el envío
+falla, sigue **pendiente** y el motivo queda guardado en
+`email_error` (por ejemplo `sin_configurar`). En el panel, cada
+pedido tiene botones **Reenviar correo** y **Descargar Excel**; el
+reenvío regenera el Excel desde las líneas guardadas (con el
+proveedor y el OB finales) y actualiza estado, fecha y motivo. Al
+almacén solo se le dice si el correo se envió o quedó pendiente, sin
+detalles técnicos.
+
+Para enviar de verdad solo falta: aplicar la migración `0004`,
+crear la cuenta de Brevo, verificar el remitente `EMAIL_FROM` y
+guardar el secret `BREVO_API_KEY` en el Worker.
+
 ## Opción futura: entrar con Google
 
 El código conserva el login con Google (OIDC), desactivado por defecto.
@@ -237,6 +311,15 @@ siguiendo después el paso 6 contra la base local (`--local` en vez de
 - Se sigue aceptando el formato antiguo de una línea
   `{ "codigo_material": "...", "cantidad": 10 }`, pero el campo
   `almacen` del cuerpo se ignora: manda el almacén de la sesión.
+- `GET /api/catalog` devuelve el proveedor y el OB efectivos para el
+  almacén de la sesión, y la respuesta de `POST /api/orders` trae las
+  líneas con esos valores finales, el `estado` (`enviado` o
+  `pendiente`), `correo_enviado` y un `mensaje` para enseñar al
+  almacén.
+- En el panel: `GET`/`POST /api/admin/correo-destinatario` lee y
+  cambia el destinatario, `POST /api/admin/pedidos/:grupo/reenviar`
+  reenvía el correo de un pedido y
+  `GET /api/admin/pedidos/:grupo/excel` descarga su Excel.
 
 ## Límites del plan gratuito
 
