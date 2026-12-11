@@ -1,9 +1,16 @@
 // Worker principal: router y API JSON sobre Cloudflare D1 (binding DB).
 //
-// Público:
+// Público (con sesión de almacén: nº de almacén + contraseña común):
 //   GET  /                 página de petición de materiales
-//   GET  /api/catalog      almacenes, materiales no bloqueados y disclaimer
-//   POST /api/orders       registra un pedido (validación de core.py)
+//   POST /api/almacen/login    entra con { almacen, password }
+//   POST /api/almacen/logout   cierra la sesión de almacén
+//   GET  /api/almacen/sesion   almacén de la sesión o 401
+//   GET  /api/catalog      materiales permitidos para ese almacén y disclaimer
+//   POST /api/orders       registra un pedido de varias líneas
+//                          { lineas: [{ codigo, cantidad }, ...] }; el
+//                          almacén sale de la sesión, nunca del cuerpo.
+//                          Se acepta también el formato antiguo de una
+//                          línea { codigo_material, cantidad }.
 //
 // Administradores (sesión + fila en la tabla admins):
 //   GET    /admin
@@ -13,6 +20,7 @@
 //   GET    /api/admin/almacenes         POST /api/admin/almacenes
 //   DELETE /api/admin/almacenes/:codigo
 //   GET    /api/admin/disclaimer        PUT  /api/admin/disclaimer
+//   POST   /api/admin/almacen-password  cambia la contraseña común de almacenes
 //   GET    /api/admin/pedidos           (últimos 200)
 //   GET    /api/admin/orders.csv        GET  /api/admin/materials.csv
 //   GET    /api/admin/admins            POST /api/admin/admins   (solo superadmin)
@@ -34,10 +42,13 @@ import {
 } from "./logic.js";
 import {
   getSession,
+  getWarehouseSession,
   handleLogin,
   handleCallback,
   handleLogout,
   sessionCookieHeader,
+  warehouseSessionCookieHeader,
+  warehouseLogoutCookieHeader,
   googleAuthEnabled,
 } from "./auth.js";
 import {
@@ -45,7 +56,9 @@ import {
   verifyPassword,
   generateSetupToken,
   sha256Hex,
+  timingSafeEqualText,
   MIN_PASSWORD_LENGTH,
+  MIN_WAREHOUSE_PASSWORD_LENGTH,
   MAX_FAILED_ATTEMPTS,
   LOCKOUT_MS,
 } from "./passwords.js";
@@ -229,65 +242,285 @@ function csvResponse(contenido, nombreArchivo) {
   });
 }
 
-// ---------- Manejadores públicos ----------
+// ---------- Sesión de almacén (página pública) ----------
 
-async function handleCatalog(env) {
-  const [almacenes, materiales, disclaimer] = await Promise.all([
-    listAlmacenes(env.DB),
-    listMateriales(env.DB, { soloDisponibles: true }),
+const ERROR_LOGIN_ALMACEN = "Almacén o contraseña incorrectos.";
+const CLAVE_HASH_ALMACEN = "almacen_password_hash";
+const MAX_LINEAS_PEDIDO = 50;
+
+/**
+ * Comprueba la cookie de almacén y que el almacén sigue existiendo
+ * (si un admin lo borra, la sesión deja de servir al instante).
+ * Devuelve { codigo, descripcion } o una Response 401.
+ */
+async function requireAlmacen(request, env) {
+  const session = await getWarehouseSession(request, env);
+  if (!session) {
+    return erroresJson(["Inicia sesión con tu número de almacén."], 401);
+  }
+  const row = await env.DB.prepare(
+    "SELECT codigo, descripcion FROM direcciones WHERE codigo = ?",
+  )
+    .bind(session.codigo)
+    .first();
+  if (!row) return erroresJson(["Inicia sesión con tu número de almacén."], 401);
+  return { codigo: row.codigo, descripcion: row.descripcion };
+}
+
+/**
+ * Verifica la contraseña común de almacenes: contra el hash guardado en
+ * configuracion si un admin la cambió desde el panel; si no, contra el
+ * secret WAREHOUSE_PASSWORD en tiempo constante. Devuelve true/false, o
+ * null si no hay ninguna contraseña configurada.
+ */
+async function verificarPasswordAlmacen(env, password) {
+  const row = await env.DB.prepare(
+    "SELECT valor FROM configuracion WHERE clave = ?",
+  )
+    .bind(CLAVE_HASH_ALMACEN)
+    .first();
+  if (row && row.valor) return verifyPassword(password, row.valor);
+  if (env.WAREHOUSE_PASSWORD) {
+    return timingSafeEqualText(password, env.WAREHOUSE_PASSWORD);
+  }
+  return null;
+}
+
+/** POST /api/almacen/login { almacen, password } */
+async function handleAlmacenLogin(request, env) {
+  if (!env.SESSION_SECRET) {
+    return erroresJson(["Falta configuración de acceso: revisa SESSION_SECRET."], 500);
+  }
+  const body = await readJsonBody(request);
+  if (!body) return erroresJson(["Cuerpo JSON no válido."], 400);
+  const codigo = normalizeCode(body.almacen);
+  const password = String(body.password ?? "");
+  const ahora = Date.now();
+
+  // Bloqueo anti-fuerza-bruta por almacén (solo códigos con forma válida
+  // se registran; el resto cae en el error genérico sin tocar la tabla).
+  const esCodigoValido = /^\d{4}$/.test(codigo);
+  let intentos = null;
+  if (esCodigoValido) {
+    intentos = await env.DB.prepare(
+      "SELECT fallos, bloqueado_hasta FROM intentos_almacen WHERE almacen = ?",
+    )
+      .bind(codigo)
+      .first();
+    if (intentos && intentos.bloqueado_hasta && Date.parse(intentos.bloqueado_hasta) > ahora) {
+      return erroresJson(
+        ["Demasiados intentos fallidos. Inténtalo de nuevo dentro de 15 minutos."],
+        429,
+      );
+    }
+  }
+
+  // Se comprueban siempre las dos cosas y el error es el mismo falle lo
+  // que falle, para no revelar si el almacén existe.
+  const [almacen, passwordOk] = await Promise.all([
+    esCodigoValido
+      ? env.DB.prepare("SELECT codigo, descripcion FROM direcciones WHERE codigo = ?")
+          .bind(codigo)
+          .first()
+      : null,
+    verificarPasswordAlmacen(env, password),
+  ]);
+  if (passwordOk === null) {
+    return erroresJson(
+      ["Falta configuración de acceso: revisa el secret WAREHOUSE_PASSWORD."],
+      500,
+    );
+  }
+
+  if (!almacen || !passwordOk) {
+    if (esCodigoValido) {
+      // Si el bloqueo anterior ya expiró, el contador empieza de cero.
+      const base =
+        intentos && intentos.bloqueado_hasta && Date.parse(intentos.bloqueado_hasta) <= ahora
+          ? 0
+          : Number(intentos?.fallos) || 0;
+      const fallos = base + 1;
+      const bloqueadoHasta =
+        fallos >= MAX_FAILED_ATTEMPTS ? new Date(ahora + LOCKOUT_MS).toISOString() : null;
+      await env.DB.prepare(
+        "INSERT INTO intentos_almacen (almacen, fallos, bloqueado_hasta) VALUES (?, ?, ?) " +
+          "ON CONFLICT(almacen) DO UPDATE SET fallos = excluded.fallos, " +
+          "bloqueado_hasta = excluded.bloqueado_hasta",
+      )
+        .bind(codigo, fallos, bloqueadoHasta)
+        .run();
+      if (bloqueadoHasta) {
+        return erroresJson(
+          ["Demasiados intentos fallidos. Inténtalo de nuevo dentro de 15 minutos."],
+          429,
+        );
+      }
+    }
+    return erroresJson([ERROR_LOGIN_ALMACEN], 401);
+  }
+
+  await env.DB.prepare("DELETE FROM intentos_almacen WHERE almacen = ?")
+    .bind(codigo)
+    .run();
+  return json(
+    { ok: true, almacen: almacen.codigo, descripcion: almacen.descripcion },
+    200,
+    { "Set-Cookie": await warehouseSessionCookieHeader(almacen.codigo, env) },
+  );
+}
+
+/** POST /api/almacen/logout — borra la cookie de almacén. */
+function handleAlmacenLogout() {
+  return json({ ok: true }, 200, { "Set-Cookie": warehouseLogoutCookieHeader() });
+}
+
+/** GET /api/almacen/sesion — almacén de la sesión o 401. */
+async function handleAlmacenSesion(request, env) {
+  const almacen = await requireAlmacen(request, env);
+  if (isResponse(almacen)) return almacen;
+  return json({ almacen: almacen.codigo, descripcion: almacen.descripcion });
+}
+
+// ---------- Manejadores públicos (con sesión de almacén) ----------
+
+async function handleCatalog(request, env) {
+  const almacen = await requireAlmacen(request, env);
+  if (isResponse(almacen)) return almacen;
+  const [{ results: materiales }, disclaimer] = await Promise.all([
+    env.DB.prepare(
+      "SELECT m.* FROM materiales m " +
+        "JOIN materiales_almacenes ma ON ma.codigo_material = m.codigo " +
+        "WHERE ma.almacen = ? AND m.bloqueado = 0 ORDER BY m.codigo",
+    )
+      .bind(almacen.codigo)
+      .all(),
     getDisclaimer(env.DB),
   ]);
   return json({
-    almacenes,
+    almacen: { codigo: almacen.codigo, descripcion: almacen.descripcion },
     materiales: materiales.map((m) => ({
       codigo: m.codigo,
       descripcion: m.descripcion,
       proveedor: m.proveedor,
+      ob: m.ob_value,
+      ob_value: m.ob_value,
       multiplo: m.multiplo,
       maximo: m.maximo,
-      almacenes: m.almacenes,
     })),
     disclaimer,
   });
 }
 
 async function handleCreateOrder(request, env) {
+  const almacen = await requireAlmacen(request, env);
+  if (isResponse(almacen)) return almacen;
+
   const body = await readJsonBody(request);
   if (!body) return erroresJson(["Cuerpo JSON no válido."], 400);
 
-  const almacen = normalizeCode(body.almacen);
-  const codigoMaterial = normalizeCode(body.codigo_material ?? body.material);
-  const cantidad = Number(body.cantidad);
-  if (!Number.isInteger(cantidad)) {
-    return erroresJson(["La cantidad debe ser un número entero."], 400);
+  // Formato nuevo: { lineas: [{ codigo, cantidad }, ...] }. Se acepta el
+  // antiguo de una línea { codigo_material, cantidad }; en ambos casos el
+  // almacén sale de la sesión y cualquier "almacen" del cuerpo se ignora.
+  let lineasCrudas;
+  if (Array.isArray(body.lineas)) {
+    lineasCrudas = body.lineas;
+  } else if (body.codigo_material !== undefined || body.material !== undefined) {
+    lineasCrudas = [
+      { codigo: body.codigo_material ?? body.material, cantidad: body.cantidad },
+    ];
+  } else {
+    return erroresJson(["Añade al menos un artículo al pedido."], 400);
+  }
+  if (lineasCrudas.length === 0) {
+    return erroresJson(["Añade al menos un artículo al pedido."], 400);
+  }
+  if (lineasCrudas.length > MAX_LINEAS_PEDIDO) {
+    return erroresJson(
+      [`Un pedido puede tener como máximo ${MAX_LINEAS_PEDIDO} artículos.`],
+      400,
+    );
   }
 
-  // Misma validación que crear_pedido() en core.py.
-  const material = await getMaterial(env.DB, codigoMaterial);
-  if (!material) return erroresJson(["Material inexistente."], 400);
-  if (material.bloqueado) return erroresJson(["Material bloqueado."], 400);
-  if (!material.almacenes.includes(almacen)) {
-    return erroresJson(["Material no permitido para este almacén."], 400);
+  const errores = [];
+  const vistos = new Set();
+  const lineas = [];
+  for (const cruda of lineasCrudas) {
+    const codigo = normalizeCode(cruda?.codigo ?? cruda?.codigo_material ?? cruda?.material);
+    const cantidad = Number(cruda?.cantidad);
+    const etiqueta = codigo || "Artículo sin código";
+    if (!codigo) {
+      errores.push("Falta el código de un artículo del pedido.");
+      continue;
+    }
+    if (vistos.has(codigo)) {
+      errores.push(`${etiqueta}: artículo repetido en el pedido.`);
+      continue;
+    }
+    vistos.add(codigo);
+    if (!Number.isInteger(cantidad)) {
+      errores.push(`${etiqueta}: la cantidad debe ser un número entero.`);
+      continue;
+    }
+    // Misma validación que crear_pedido() en core.py, línea a línea.
+    const material = await getMaterial(env.DB, codigo);
+    if (!material) {
+      errores.push(`${etiqueta}: material inexistente.`);
+      continue;
+    }
+    if (material.bloqueado) {
+      errores.push(`${etiqueta}: material bloqueado.`);
+      continue;
+    }
+    if (!material.almacenes.includes(almacen.codigo)) {
+      errores.push(`${etiqueta}: material no permitido para este almacén.`);
+      continue;
+    }
+    const erroresCantidad = validateCantidad(cantidad, material.multiplo, material.maximo);
+    if (erroresCantidad.length) {
+      errores.push(...erroresCantidad.map((e) => `${etiqueta}: ${e}`));
+      continue;
+    }
+    lineas.push({ material, cantidad });
   }
-  const errores = validateCantidad(cantidad, material.multiplo, material.maximo);
+  // Si una línea falla no se registra ninguna.
   if (errores.length) return erroresJson(errores, 400);
 
   const fecha = new Date().toISOString().replace(/\.\d{3}Z$/, "+00:00");
-  const result = await env.DB.prepare(
-    "INSERT INTO pedidos (fecha, almacen, codigo_material, descripcion, proveedor, ob_value, cantidad) " +
-      "VALUES (?, ?, ?, ?, ?, ?, ?)",
-  )
-    .bind(
+  const grupo = crypto.randomUUID();
+  const statements = lineas.map(({ material, cantidad }) =>
+    env.DB.prepare(
+      "INSERT INTO pedidos (fecha, almacen, codigo_material, descripcion, proveedor, ob_value, cantidad, grupo) " +
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+    ).bind(
       fecha,
-      almacen,
+      almacen.codigo,
       material.codigo,
       material.descripcion,
       material.proveedor,
       material.ob_value,
       cantidad,
-    )
-    .run();
-  return json({ id: result.meta.last_row_id }, 201);
+      grupo,
+    ),
+  );
+  const resultados = await env.DB.batch(statements);
+  return json(
+    {
+      ok: true,
+      grupo,
+      almacen: almacen.codigo,
+      descripcion: almacen.descripcion,
+      total_lineas: lineas.length,
+      lineas: lineas.map(({ material, cantidad }, i) => ({
+        id: resultados[i]?.meta?.last_row_id ?? null,
+        codigo: material.codigo,
+        descripcion: material.descripcion,
+        proveedor: material.proveedor,
+        ob: material.ob_value,
+        cantidad,
+      })),
+    },
+    201,
+  );
 }
 
 // ---------- Manejadores de administración ----------
@@ -402,6 +635,39 @@ async function handleSaveDisclaimer(request, env) {
   } else {
     await env.DB.prepare("INSERT INTO disclaimers (texto) VALUES (?)").bind(texto).run();
   }
+  return json({ ok: true });
+}
+
+/**
+ * POST /api/admin/almacen-password { password, password_confirm? }
+ * Cambia la contraseña común de almacenes: se guarda su hash PBKDF2 en
+ * configuracion y a partir de ahí manda sobre el secret
+ * WAREHOUSE_PASSWORD. También limpia los bloqueos por intentos fallidos.
+ * Las sesiones de almacén ya abiertas siguen hasta que caduquen (12 h).
+ */
+async function handleSaveAlmacenPassword(request, env) {
+  const body = await readJsonBody(request);
+  if (!body) return erroresJson(["Cuerpo JSON no válido."], 400);
+  const password = String(body.password ?? "");
+  const errores = [];
+  if (password.length < MIN_WAREHOUSE_PASSWORD_LENGTH) {
+    errores.push(
+      `La contraseña de almacenes debe tener al menos ${MIN_WAREHOUSE_PASSWORD_LENGTH} caracteres.`,
+    );
+  }
+  if (body.password_confirm !== undefined && String(body.password_confirm) !== password) {
+    errores.push("Las contraseñas no coinciden.");
+  }
+  if (errores.length) return erroresJson(errores, 400);
+
+  await env.DB.batch([
+    env.DB.prepare(
+      "INSERT INTO configuracion (clave, valor, updated_at) VALUES (?, ?, ?) " +
+        "ON CONFLICT(clave) DO UPDATE SET valor = excluded.valor, " +
+        "updated_at = excluded.updated_at",
+    ).bind(CLAVE_HASH_ALMACEN, await hashPassword(password), new Date().toISOString()),
+    env.DB.prepare("DELETE FROM intentos_almacen"),
+  ]);
   return json({ ok: true });
 }
 
@@ -681,8 +947,19 @@ export async function handleRequest(request, env) {
       return handleLogout();
     }
 
-    // API pública
-    if (method === "GET" && path === "/api/catalog") return handleCatalog(env);
+    // API pública: sesión de almacén + catálogo y pedidos de ese almacén
+    if (method === "POST" && path === "/api/almacen/login") {
+      if (!checkCsrf(request)) return erroresJson(["Petición no válida."], 403);
+      return handleAlmacenLogin(request, env);
+    }
+    if (method === "POST" && path === "/api/almacen/logout") {
+      if (!checkCsrf(request)) return erroresJson(["Petición no válida."], 403);
+      return handleAlmacenLogout();
+    }
+    if (method === "GET" && path === "/api/almacen/sesion") {
+      return handleAlmacenSesion(request, env);
+    }
+    if (method === "GET" && path === "/api/catalog") return handleCatalog(request, env);
     if (method === "POST" && path === "/api/orders") {
       if (!checkCsrf(request)) return erroresJson(["Petición no válida."], 403);
       return handleCreateOrder(request, env);
@@ -728,6 +1005,9 @@ export async function handleRequest(request, env) {
       if (method === "PUT" && path === "/api/admin/disclaimer") {
         return handleSaveDisclaimer(request, env);
       }
+      if (method === "POST" && path === "/api/admin/almacen-password") {
+        return handleSaveAlmacenPassword(request, env);
+      }
       if (method === "GET" && path === "/api/admin/pedidos") {
         return json({ pedidos: await listPedidos(env.DB, 200) });
       }
@@ -735,7 +1015,7 @@ export async function handleRequest(request, env) {
         const pedidos = await listPedidos(env.DB, 10000);
         return csvResponse(
           toCsv(pedidos, [
-            "id", "fecha", "almacen", "codigo_material", "descripcion",
+            "id", "grupo", "fecha", "almacen", "codigo_material", "descripcion",
             "proveedor", "ob_value", "cantidad", "estado",
           ]),
           "pedidos.csv",
