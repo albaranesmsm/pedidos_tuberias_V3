@@ -82,3 +82,48 @@ test("el panel reenvía y descarga el Excel por pedido y configura el destinatar
   assert.match(html, /p\.email_error/);
   assert.match(html, /p\.email_enviado_at/);
 });
+
+test("diseño corporativo Mahou: logo embebido y rojo corporativo", async () => {
+  const { publicPage } = await import("../src/pages.js");
+  for (const html of [publicPage("PETICIÓN DE MATERIALES"), adminPage("PETICIÓN DE MATERIALES")]) {
+    assert.match(html, /<img src="data:image\/png;base64,iVBORw0K/);
+    assert.match(html, /alt="Mahou San Miguel"/);
+    assert.match(html, /--mahou-rojo: #ED1C24/);
+    assert.match(html, /class="marca"/);
+    // Sin CDNs ni fuentes externas.
+    assert.doesNotMatch(html, /https?:\/\/(?!example)/);
+  }
+});
+
+test("la página pública tiene pestañas, mis pedidos y código en el éxito", async () => {
+  const { publicPage } = await import("../src/pages.js");
+  const html = publicPage("PETICIÓN DE MATERIALES");
+  assert.match(html, /id="tab-nuevo"[^>]*>Nuevo pedido</);
+  assert.match(html, /id="tab-mis-pedidos"[^>]*>Mis pedidos</);
+  assert.match(html, /id="vista-mis-pedidos"/);
+  assert.match(html, /\/api\/almacen\/pedidos/);
+  assert.match(html, /data-detalle-pedido/);
+  assert.match(html, /id="exito-codigo"/);
+  assert.match(html, /datos\.codigo_pedido/);
+  assert.match(html, /id="ver-mis-pedidos"[^>]*>Ver mis pedidos</);
+  // Leyenda de estados con etiquetas de color.
+  assert.match(html, /estado estado-gris">Pendiente de envío</);
+  assert.match(html, /estado estado-azul">Enviado</);
+  assert.match(html, /estado estado-verde">Confirmado</);
+  assert.match(html, /estado estado-rojo">Incidencia</);
+});
+
+test("el panel muestra salud, código de pedido y botones RPA", () => {
+  const html = adminPage("PETICIÓN DE MATERIALES");
+  assert.match(html, /Salud de los pedidos/);
+  assert.match(html, /id="resumen-salud"/);
+  assert.match(html, /\/api\/admin\/salud/);
+  assert.match(html, /Sin confirmación \+48 h/);
+  assert.match(html, /p\.codigo_pedido/);
+  assert.match(html, /data-rpa-ok/);
+  assert.match(html, />Marcar confirmado<\/button>/);
+  assert.match(html, /data-rpa-incidencia/);
+  assert.match(html, />Marcar incidencia<\/button>/);
+  assert.match(html, /\/rpa"/);
+  assert.match(html, /etiquetaEstado\(p\)/);
+});
