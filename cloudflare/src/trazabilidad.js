@@ -6,9 +6,10 @@
 //   - AAAA: código del almacén que pide.
 //   - NNNN: secuencia diaria de ese almacén, con relleno a 4 dígitos.
 // El código es único por pedido (grupo de líneas) y viaja en la web,
-// en el asunto y el cuerpo del correo y en el Excel, para poder seguir
-// el pedido de principio a fin y para que el RPA de la compañía lo
-// devuelva en su correo de confirmación.
+// en el asunto y el cuerpo del correo y en el nombre del archivo
+// Excel (nunca dentro del Excel, que conserva sus 11 columnas), para
+// poder seguir el pedido de principio a fin y para que el RPA de la
+// compañía lo devuelva en su correo de confirmación.
 //
 // Estado visible (derivado de las columnas de pedidos):
 //   pendiente          registrado, correo aún sin enviar
@@ -156,6 +157,14 @@ export function agruparPedidos(filas) {
       rpa_estado: primera.rpa_estado ?? null,
       rpa_detalle: primera.rpa_detalle ?? null,
       rpa_at: primera.rpa_at ?? null,
+      // OA generadas por el RPA (una por línea; pueden repetirse o
+      // cambiar según proveedor/OB): es el dato que interesa al
+      // usuario, así que va también en el resumen del pedido.
+      oas: [
+        ...new Set(
+          ordenadas.map((l) => l.oa).filter((oa) => oa != null && oa !== ""),
+        ),
+      ],
       lineas: ordenadas.map((l) => ({
         id: l.id,
         codigo: l.codigo_material,
@@ -163,6 +172,8 @@ export function agruparPedidos(filas) {
         proveedor: l.proveedor,
         ob: l.ob_value,
         cantidad: l.cantidad,
+        oa: l.oa ?? null,
+        resultado_rpa: l.resultado_rpa ?? null,
       })),
     };
   });
