@@ -138,3 +138,94 @@ test("el panel muestra salud, código de pedido y botones RPA", () => {
   assert.match(html, /p\.oa/);
   assert.match(html, /p\.resultado_rpa/);
 });
+
+test("revisión tipo carrito: referencia y cantidad editables, eliminar y totales", async () => {
+  const { publicPage } = await import("../src/pages.js");
+  const html = publicPage("PETICIÓN DE MATERIALES");
+  // Modal de revisión accesible.
+  assert.match(html, /id="modal-revision"/);
+  assert.match(html, /role="dialog" aria-modal="true"/);
+  assert.match(html, />Comprueba tu pedido</);
+  assert.match(html, /Tu carrito para el/);
+  assert.match(html, /id="revision-volver"[^>]*>\s*Volver y modificar</);
+  assert.match(html, /id="revision-confirmar"[^>]*>\s*Confirmar y enviar pedido</);
+  // Solo referencia y cantidad por línea: sin descripción/proveedor/OB
+  // en el pintado del carrito.
+  const pintar = html.slice(
+    html.indexOf("function pintarRevision()"),
+    html.indexOf("function mostrarRevision()"),
+  );
+  assert.match(pintar, /carrito-referencia/);
+  assert.match(pintar, /esc\(m\.codigo\)/);
+  assert.doesNotMatch(pintar, /m\.descripcion|m\.proveedor|m\.ob/);
+  // Cantidad editable con -/+ e input, eliminar fila y totales.
+  assert.match(html, /data-revision-sumar/);
+  assert.match(html, /data-revision-restar/);
+  assert.match(html, /data-revision-cantidad/);
+  assert.match(html, /data-revision-eliminar/);
+  assert.match(html, />Eliminar<\/button>/);
+  assert.match(html, /id="revision-total"/);
+  assert.match(html, /Tu carrito está vacío/);
+  // Sin líneas no se puede confirmar.
+  assert.match(
+    html,
+    /revision-confirmar"\)\.disabled = elegidos\.length === 0/,
+  );
+  // «Confirmar pedido» solo abre la revisión; el envío va en el
+  // botón final del carrito.
+  const confirmar = html.slice(
+    html.indexOf('getElementById("confirmar").addEventListener'),
+    html.indexOf('getElementById("revision-volver")'),
+  );
+  assert.match(confirmar, /mostrarRevision\(\)/);
+  assert.doesNotMatch(confirmar, /api\("\/api\/orders"/);
+  const enviar = html.slice(
+    html.indexOf('getElementById("revision-confirmar").addEventListener'),
+    html.indexOf("var incidenciaCodigoPedido"),
+  );
+  assert.match(enviar, /api\("\/api\/orders"/);
+  assert.match(enviar, /validarSeleccion\(\)/);
+});
+
+test("abrir incidencia desde Mis pedidos con contacto obligatorio", async () => {
+  const { publicPage } = await import("../src/pages.js");
+  const html = publicPage("PETICIÓN DE MATERIALES");
+  assert.match(html, /data-abrir-incidencia/);
+  assert.match(html, />Abrir incidencia<\/button>/);
+  assert.match(html, /etiqueta-incidencia">Incidencia abierta/);
+  assert.match(html, /id="modal-incidencia"/);
+  for (const opcion of [
+    "Retraso en el pedido",
+    "Incidencia con el sistema",
+    "Cancelar pedido",
+    "Otras consultas",
+  ]) {
+    assert.ok(html.includes(opcion), opcion);
+  }
+  assert.match(html, /id="incidencia-texto" maxlength="50"/);
+  assert.match(html, /id="incidencia-contador"[^>]*>0 \/ 50</);
+  assert.match(html, /id="incidencia-email" type="email"[^>]*required/);
+  assert.match(html, /Correo de contacto/);
+  assert.match(html, /id="incidencia-telefono" type="tel"[^>]*required/);
+  assert.match(html, /Teléfono de contacto/);
+  assert.match(html, /id="incidencia-enviar" type="submit">Enviar incidencia</);
+  assert.match(html, /\/incidencias"/);
+  assert.match(html, /contacto_email: contactoEmail/);
+  assert.match(html, /contacto_telefono: contactoTelefono/);
+});
+
+test("el panel lista incidencias con contacto y configura su correo", () => {
+  const html = adminPage("PETICIÓN DE MATERIALES");
+  assert.match(html, /<h2>Incidencias<\/h2>/);
+  assert.match(html, /id="tabla-incidencias"/);
+  assert.match(html, /\/api\/admin\/incidencias/);
+  assert.match(html, /data-resolver-incidencia/);
+  assert.match(html, />Marcar resuelta<\/button>/);
+  assert.match(html, /i\.contacto_email/);
+  assert.match(html, /i\.contacto_telefono/);
+  assert.match(html, /id="form-correo-incidencias"/);
+  assert.match(html, /id="ci-email" type="email"/);
+  assert.match(html, /\/api\/admin\/correo-incidencias/);
+  assert.match(html, /Vacío = correo de pedidos/);
+  assert.match(html, /"incidencias_abiertas", "Incidencias abiertas"/);
+});
