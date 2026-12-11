@@ -1,5 +1,1 @@
-streamlit
-pandas
-openpyxl
-gspread
-google-auth
+streamlit>=1.37,<2
