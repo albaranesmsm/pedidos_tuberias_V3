@@ -1,0 +1,20 @@
+# Configuración del Worker de Cloudflare (plan gratuito).
+# Guía de puesta en marcha: ver README.md de esta carpeta.
+# Aquí NO van secrets: se configuran en el panel de Cloudflare o con
+# `npx wrangler secret put <NOMBRE>` (ver README).
+
+name = "pedidos-tuberias"
+main = "src/index.js"
+compatibility_date = "2025-06-01"
+workers_dev = true
+
+[vars]
+APP_NAME = "PETICIÓN DE MATERIALES"
+
+[[d1_databases]]
+binding = "DB"
+database_name = "pedidos-tuberias"
+# Sustituye este valor por el ID real de tu base D1
+# (panel de Cloudflare > Storage & Databases > D1, o al crearla con wrangler).
+database_id = "92b021f8-a2ee-4a7a-9ce6-b5aef0b26aa4"
+migrations_dir = "migrations"
