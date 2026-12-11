@@ -7,7 +7,10 @@ gratuito, como alternativa a Streamlit. La versión de Streamlit (`app.py` y
 - La página de petición pide entrar con el **número de almacén** (4 cifras)
   y una **contraseña común a todos los almacenes**. Tras entrar, cada
   almacén ve solo los artículos que tiene permitidos, elige varios con sus
-  cantidades y confirma el pedido entero de una vez. La sesión de almacén
+  cantidades y, antes de enviar, los comprueba en una **revisión tipo
+  carrito** (solo referencia y cantidad por línea, editable con −/+ o
+  escribiendo la cantidad, con botón eliminar por fila y totales; si el
+  carrito queda vacío no se puede confirmar). La sesión de almacén
   dura 12 horas.
 - El panel de administración (`/admin`) pide entrar con **correo y
   contraseña**. Solo entran los correos que estén en la lista de
@@ -20,10 +23,14 @@ gratuito, como alternativa a Streamlit. La versión de Streamlit (`app.py` y
 - Cada pedido recibe un **código único** `MSM-AAAAMMDD-AAAA-NNNN`
   que aparece en la web, en el asunto y el cuerpo del correo y en el
   Excel, para poder seguirlo de principio a fin. El almacén puede
-  ver el estado de sus pedidos en la pestaña **Mis pedidos**, y el
-  panel tiene un resumen de **salud** con las incidencias (correos
-  que no han salido o han rebotado, pedidos sin confirmar…). Ver
-  «Trazabilidad, estados y confirmación del RPA».
+  ver el estado de sus pedidos en la pestaña **Mis pedidos** y abrir
+  una **incidencia** sobre cualquiera de ellos (retraso, incidencia
+  con el sistema, cancelar pedido u otras consultas, con correo y
+  teléfono de contacto obligatorios), y el panel tiene un resumen de
+  **salud** con las incidencias (correos que no han salido o han
+  rebotado, pedidos sin confirmar, incidencias abiertas…). Ver
+  «Trazabilidad, estados y confirmación del RPA» e «Incidencias del
+  almacén».
 - La web lleva el **logo de Mahou San Miguel** y los colores
   corporativos (rojo `#ED1C24`, blanco, negro y grises), sin
   dependencias externas: el logo va embebido en el código
@@ -92,8 +99,9 @@ líneas de un mismo pedido), `0004_correo_pedidos.sql` (columnas
 `email_enviado_at` y `email_error` en pedidos para el envío por
 correo), `0005_trazabilidad.sql` (código de pedido, seguimiento del
 correo y del RPA, registro de códigos y tabla de eventos de
-auditoría) y `0006_oa_resultado_rpa.sql` (OA y resultado del RPA
-por línea de pedido).
+auditoría), `0006_oa_resultado_rpa.sql` (OA y resultado del RPA
+por línea de pedido) y `0007_incidencias.sql` (tabla `incidencias`
+con tipo, texto, contacto y estado de las que abre el almacén).
 
 - **Con comandos** (opción B): dentro de esta carpeta, ejecuta
   `npx wrangler d1 migrations apply pedidos-tuberias --remote`
@@ -102,12 +110,13 @@ por línea de pedido).
 - **Sin comandos**: en el panel, abre tu base D1 → pestaña **Console**,
   pega el contenido de cada archivo de `migrations/` en orden y ejecútalo.
 
-Si la base ya existía con las migraciones 0001 a 0005 aplicadas, solo
-falta aplicar la 0006. Ojo: la 0003, la 0004, la 0005 y la 0006 se
+Si la base ya existía con las migraciones 0001 a 0006 aplicadas, solo
+falta aplicar la 0007. Ojo: la 0003, la 0004, la 0005 y la 0006 se
 aplican **una sola vez** (sus `ALTER TABLE pedidos ADD COLUMN ...`
-fallarían si se repiten). Aplica la 0005 y la 0006 **antes** de
-desplegar la versión con trazabilidad y OA: el código nuevo guarda
-el código de pedido y la OA en las columnas que crean. Con `wrangler d1 migrations apply` no hay problema:
+fallarían si se repiten). Aplica cada migración **antes** de
+desplegar la versión que la usa: el código nuevo guarda el código
+de pedido, la OA y las incidencias en las columnas y tablas que
+crean. Con `wrangler d1 migrations apply` no hay problema:
 wrangler recuerda qué migraciones ya aplicó y no las repite.
 
 La base empieza vacía: al entrar al panel crearás primero los almacenes y
@@ -279,7 +288,11 @@ eventos de entrega o rebote del webhook. Variables del Worker:
 | `EXCEL_PASSWORD` | Variable | Contraseña de protección de la hoja del Excel (opcional; vacía = sin protección). |
 
 El destinatario también se puede cambiar desde el panel (sección
-**Correo de pedidos**); el guardado ahí manda sobre `EMAIL_TO`.
+**Correo de pedidos**); el guardado ahí manda sobre `EMAIL_TO`. En
+la misma sección se configura el **correo de incidencias**
+(`configuracion.email_incidencias`): a dónde se avisa cuando un
+almacén abre una incidencia; si se deja vacío se usa el
+destinatario de los pedidos.
 
 En el panel, cada pedido tiene botones **Reenviar correo** y
 **Descargar Excel**; el reenvío regenera el Excel desde las líneas
@@ -288,7 +301,7 @@ fecha, `messageId` y motivo. Al almacén solo se le dice si el correo
 se envió o quedó pendiente, sin detalles técnicos.
 
 Para enviar de verdad solo falta: aplicar las migraciones `0004`,
-`0005` y `0006`, crear la cuenta de Brevo, verificar el remitente
+`0005`, `0006` y `0007`, crear la cuenta de Brevo, verificar el remitente
 `EMAIL_FROM` y guardar el secret `BREVO_API_KEY` en el Worker.
 
 ## Trazabilidad, estados y confirmación del RPA
@@ -434,7 +447,8 @@ son:
 
 **Salud y alertas.** El panel abre con un resumen de incidencias:
 pedidos pendientes sin enviar, con error de correo, rebotados,
-incidencias del RPA y enviados sin confirmación del RPA de más de
+incidencias del RPA, incidencias abiertas por los almacenes y
+enviados sin confirmación del RPA de más de
 48 horas, con la lista de pedidos afectados y sus acciones
 (reenviar, descargar Excel, marcar respuesta RPA). El mismo informe
 está en `GET /api/admin/salud` (contadores y pedidos por categoría)
@@ -444,10 +458,45 @@ algo en esas listas; de momento no hay cron dentro del Worker.
 **Mis pedidos.** Con su sesión, cada almacén ve en la pestaña
 **Mis pedidos** solo sus pedidos, agrupados por código, con fecha,
 líneas, unidades, estado con su explicación, la OA generada por el
-RPA cuando la hay y el detalle del RPA si lo hay; el botón **Ver
+RPA cuando la hay, el detalle del RPA si lo hay y una etiqueta si
+tiene una incidencia abierta; el botón **Ver
 detalle** despliega las líneas con su OA y resultado por línea. Por API:
 `GET /api/almacen/pedidos` y `GET /api/almacen/pedidos/:codigo`
 (404 si el código es de otro almacén).
+
+## Incidencias del almacén
+
+Desde **Mis pedidos**, cada pedido tiene un botón **Abrir
+incidencia** con cuatro motivos cerrados: **Retraso en el pedido**,
+**Incidencia con el sistema**, **Cancelar pedido** y **Otras
+consultas** (esta última con un texto obligatorio de máximo 50
+caracteres y contador; en el resto de motivos el texto se rechaza
+si viene). Siempre se piden **correo y teléfono de contacto**
+obligatorios y validados (formato de correo; teléfono español de 9
+dígitos admitiendo prefijo `+34`/`0034` y espacios).
+
+Al enviarla (`POST /api/almacen/pedidos/:codigo/incidencias`, solo
+pedidos del almacén de la sesión; 404 si es de otro) la incidencia
+se guarda en la tabla `incidencias` (migración `0007`, estado
+`abierta`, evento `incidencia_usuario` en `pedido_eventos`) y se
+avisa por correo vía Brevo, sin adjunto, al destinatario de
+incidencias configurado en el panel (sección **Correo de pedidos**;
+vacío = destinatario de pedidos, por defecto
+`dvictoresg@mahou-sanmiguel.com`), **en copia (CC) al correo de
+contacto** y con ese correo como `replyTo`. El aviso lleva toda la
+información: código de pedido, almacén (código y descripción), tipo
+de incidencia, texto si hay, correo y teléfono de contacto, fechas
+de la incidencia y del pedido, y las líneas con referencia y
+cantidad. Si el correo falla, la incidencia queda registrada
+igualmente, el almacén recibe un mensaje honesto sin detalles
+técnicos y el motivo queda en `email_error`.
+
+En el panel, la sección **Incidencias** lista las abiertas primero
+(fecha, pedido, almacén, tipo, texto, contacto, estado y si el
+aviso salió) con botón **Marcar resuelta**
+(`POST /api/admin/incidencias/:id/resolver`, idempotente). Las
+abiertas también cuentan en la salud (`incidencias_abiertas` en
+`GET /api/admin/salud`, con la lista y los pedidos afectados).
 
 ## Opción futura: entrar con Google
 
@@ -497,14 +546,24 @@ siguiendo después el paso 6 contra la base local (`--local` en vez de
   descripción, `correo_enviado` y un `mensaje` para enseñar al
   almacén.
 - `GET /api/almacen/pedidos` lista los pedidos del almacén de la
-  sesión agrupados por código y con su estado visible;
+  sesión agrupados por código y con su estado visible (incluido
+  `incidencia_abierta`/`incidencias_abiertas`);
   `GET /api/almacen/pedidos/:codigo` da el detalle con líneas.
+- `POST /api/almacen/pedidos/:codigo/incidencias` abre una
+  incidencia `{ "tipo": "retraso|sistema|cancelar|otras",
+  "texto": "...", "contacto_email": "...",
+  "contacto_telefono": "..." }` (texto solo en `otras`, obligatorio
+  y máximo 50 caracteres; contacto siempre obligatorio). Responde
+  201 con la incidencia, `correo_enviado` y un `mensaje`.
 - Integraciones con token: `POST /api/brevo/webhook` (secret
   `BREVO_WEBHOOK_TOKEN`) y `POST /api/rpa/confirmacion` (secret
   `RPA_WEBHOOK_TOKEN`, cabecera `X-RPA-Token`). Sin el secret
   configurado responden 503; con token erróneo, 401.
 - En el panel: `GET`/`POST /api/admin/correo-destinatario` lee y
-  cambia el destinatario, `POST /api/admin/pedidos/:grupo/reenviar`
+  cambia el destinatario de pedidos,
+  `GET`/`POST /api/admin/correo-incidencias` el de incidencias
+  (vacío = el de pedidos), `GET /api/admin/incidencias` las lista y
+  `POST /api/admin/incidencias/:id/resolver` marca una resuelta, `POST /api/admin/pedidos/:grupo/reenviar`
   reenvía el correo de un pedido,
   `GET /api/admin/pedidos/:grupo/excel` descarga su Excel,
   `POST /api/admin/pedidos/:grupo/rpa` marca a mano la respuesta del
