@@ -61,6 +61,11 @@ test("el Excel generado se abre con openpyxl con valores y tipos correctos", (t)
   assert.match(texto, /<sheet name="Pedido"/);
   assert.match(texto, /<sheetProtection sheet="1" password="F333"/);
   for (const columna of COLUMNAS_EXCEL) assert.ok(texto.includes(columna), columna);
+  // Solo las 11 columnas originales: el código de pedido NO va en el
+  // Excel en ninguna columna (va en asunto, cuerpo y nombre de archivo).
+  assert.equal(COLUMNAS_EXCEL.length, 11);
+  assert.ok(!texto.includes("MSM-20261211-8005-0001"));
+  assert.ok(!texto.includes("Código pedido"));
 
   let salida;
   try {
@@ -74,14 +79,19 @@ wb = openpyxl.load_workbook(sys.argv[1])
 assert wb.sheetnames == ["Pedido"], wb.sheetnames
 ws = wb["Pedido"]
 filas = list(ws.iter_rows(values_only=True))
-assert filas[0] == ("Fecha solicitud", "OB", "Comprador", "LM aux", "Cód Prov", "Proveedor", "Suc/planta", "Dir entr", "Nº artículo", "Descripción", "Autorizar cant", "Código pedido"), filas[0]
-assert filas[1] == (datetime.datetime(2026, 12, 11), "31005896", 2668838, "00004014", "10381", None, 8040, "8005", "0400153", "DINFEX Antialgas", 20, "MSM-20261211-8005-0001"), filas[1]
-assert filas[2] == (datetime.datetime(2026, 12, 11), "14002291", 2668838, "00004014", "564689", None, 8040, "8005", "1600051", "PYTHON A2 Inund 2 P", 25, "MSM-20261211-8005-0001"), filas[2]
+assert filas[0] == ("Fecha solicitud", "OB", "Comprador", "LM aux", "Cód Prov", "Proveedor", "Suc/planta", "Dir entr", "Nº artículo", "Descripción", "Autorizar cant"), filas[0]
+assert filas[1] == (datetime.datetime(2026, 12, 11), "31005896", 2668838, "00004014", "10381", None, 8040, "8005", "0400153", "DINFEX Antialgas", 20), filas[1]
+assert filas[2] == (datetime.datetime(2026, 12, 11), "14002291", 2668838, "00004014", "564689", None, 8040, "8005", "1600051", "PYTHON A2 Inund 2 P", 25), filas[2]
 # Tipos: fecha de verdad, LM aux y artículo como texto con sus ceros.
 assert ws["A2"].number_format == "yyyy-mm-dd", ws["A2"].number_format
 assert isinstance(ws["D2"].value, str) and ws["D2"].value == "00004014"
 assert isinstance(ws["I2"].value, str) and ws["I2"].value == "0400153"
-assert ws["L1"].value == "Código pedido" and ws["L2"].value == "MSM-20261211-8005-0001"
+# Sin columnas extra: L/M/N vacías (L y M las rellena el RPA con
+# OA/Resultado) y el código de pedido no aparece en ninguna celda.
+assert ws.max_column == 11, ws.max_column
+assert ws["L1"].value is None and ws["M1"].value is None and ws["N1"].value is None
+assert ws["L2"].value is None and ws["M2"].value is None and ws["N2"].value is None
+assert all("MSM-" not in str(c.value or "") for fila in ws.iter_rows() for c in fila)
 assert ws.protection.sheet is True
 assert ws.protection.password == "F333", ws.protection.password
 print("openpyxl OK")
