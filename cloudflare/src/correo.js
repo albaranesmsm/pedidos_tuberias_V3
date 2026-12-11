@@ -1,0 +1,141 @@
+// Envío del pedido por correo con el Excel adjunto, vía la API de Brevo
+// (https://developers.brevo.com/reference/sendtransacemail).
+//
+// Configuración por variables del Worker:
+//   BREVO_API_KEY   secret con la clave de API de Brevo.
+//   EMAIL_FROM      correo remitente (debe estar verificado en Brevo).
+//   EMAIL_FROM_NAME nombre del remitente (por defecto
+//                   «Petición de Materiales»).
+//   EMAIL_TO        destinatario por defecto; un administrador puede
+//                   cambiarlo desde el panel (configuracion.email_to),
+//                   que tiene prioridad sobre esta variable.
+//
+// Si falta la clave o el remitente no se intenta enviar nada y se
+// devuelve { enviado: false, motivo: "sin_configurar" }: el pedido
+// queda registrado en estado 'pendiente' y se puede reenviar desde el
+// panel cuando el correo esté configurado.
+
+export const EMAIL_TO_POR_DEFECTO = "dvictoresg@mahou-sanmiguel.com";
+export const EMAIL_FROM_NAME_POR_DEFECTO = "Petición de Materiales";
+
+const URL_BREVO = "https://api.brevo.com/v3/smtp/email";
+const TIPO_XLSX =
+  "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet";
+
+/** Uint8Array -> base64 (por trozos, sin depender de Buffer). */
+export function bytesABase64(bytes) {
+  let binario = "";
+  const trozo = 0x8000;
+  for (let i = 0; i < bytes.length; i += trozo) {
+    binario += String.fromCharCode(...bytes.subarray(i, i + trozo));
+  }
+  return btoa(binario);
+}
+
+/** Asunto y cuerpo del correo, con el resumen de líneas del pedido. */
+export function componerCorreoPedido(pedido) {
+  const asunto =
+    `Pedido de materiales almacén ${pedido.almacen}` +
+    (pedido.descripcion ? ` - ${pedido.descripcion}` : "");
+  const lineas = pedido.lineas.map(
+    (l) =>
+      `- ${l.codigo} · ${l.descripcion} · cantidad ${l.cantidad}` +
+      ` · proveedor ${l.proveedor} · OB ${l.ob}`,
+  );
+  const cuerpo = [
+    `Nuevo pedido de materiales del almacén ${pedido.almacen}` +
+      (pedido.descripcion ? ` - ${pedido.descripcion}` : "") +
+      ".",
+    "",
+    "Artículos pedidos:",
+    ...lineas,
+    "",
+    "Se adjunta el Excel del pedido con el formato habitual.",
+  ].join("\n");
+  return { asunto, cuerpo };
+}
+
+/**
+ * Intenta enviar el correo del pedido con el Excel adjunto.
+ * pedido: { almacen, descripcion, lineas, destinatario? }.
+ * Devuelve { enviado: true, destinatario, messageId? } o
+ * { enviado: false, motivo, detalle? } sin lanzar nunca: un fallo de
+ * correo no debe romper el registro del pedido.
+ */
+export async function enviarCorreoPedido(
+  env,
+  pedido,
+  excelBytes,
+  nombreArchivo,
+  fetchFn = globalThis.fetch,
+) {
+  const apiKey = String(env?.BREVO_API_KEY ?? "").trim();
+  const remitente = String(env?.EMAIL_FROM ?? "").trim();
+  if (!apiKey || !remitente) {
+    return { enviado: false, motivo: "sin_configurar" };
+  }
+  const destinatario =
+    String(pedido.destinatario ?? "").trim() ||
+    String(env?.EMAIL_TO ?? "").trim() ||
+    EMAIL_TO_POR_DEFECTO;
+  const { asunto, cuerpo } = componerCorreoPedido(pedido);
+
+  let respuesta;
+  try {
+    respuesta = await fetchFn(URL_BREVO, {
+      method: "POST",
+      headers: {
+        "api-key": apiKey,
+        "Content-Type": "application/json",
+        Accept: "application/json",
+      },
+      body: JSON.stringify({
+        sender: {
+          email: remitente,
+          name:
+            String(env?.EMAIL_FROM_NAME ?? "").trim() ||
+            EMAIL_FROM_NAME_POR_DEFECTO,
+        },
+        to: [{ email: destinatario }],
+        subject: asunto,
+        textContent: cuerpo,
+        attachment: [
+          {
+            name: nombreArchivo,
+            content: bytesABase64(excelBytes),
+            type: TIPO_XLSX,
+          },
+        ],
+      }),
+    });
+  } catch (err) {
+    return {
+      enviado: false,
+      motivo: "error_red",
+      detalle: String(err?.message ?? err).slice(0, 300),
+    };
+  }
+
+  if (!respuesta.ok) {
+    let detalle = "";
+    try {
+      detalle = (await respuesta.text()).slice(0, 300);
+    } catch {
+      // Sin detalle: basta el código HTTP.
+    }
+    return {
+      enviado: false,
+      motivo: `http_${respuesta.status}`,
+      detalle,
+    };
+  }
+
+  let messageId;
+  try {
+    const datos = await respuesta.json();
+    messageId = datos?.messageId;
+  } catch {
+    // Brevo puede responder sin JSON; el envío ya está aceptado.
+  }
+  return { enviado: true, destinatario, messageId };
+}
