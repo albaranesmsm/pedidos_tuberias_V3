@@ -228,8 +228,25 @@ function crearDbFalsa() {
         email_enviado_at: null, email_error: null,
         email_message_id: null, email_entregado_at: null,
         rpa_estado: null, rpa_detalle: null, rpa_at: null,
+        oa: null, resultado_rpa: null,
       });
       return { run: { meta: { last_row_id: id } } };
+    }
+    if (s.startsWith("UPDATE pedidos SET") && s.endsWith("WHERE id = ?")) {
+      const fila = tablas.pedidos.find((p) => p.id === args[args.length - 1]);
+      if (fila) {
+        const asignaciones = s
+          .slice("UPDATE pedidos SET ".length, s.lastIndexOf(" WHERE id = ?"))
+          .split(", ");
+        let i = 0;
+        for (const asignacion of asignaciones) {
+          const [columna, valor] = asignacion.split(" = ");
+          if (valor === "?") fila[columna] = args[i++];
+          else if (valor === "NULL") fila[columna] = null;
+          else fila[columna] = valor.replace(/^'|'$/g, "");
+        }
+      }
+      return { run: { meta: {} } };
     }
     if (s.startsWith("UPDATE pedidos SET")) {
       const grupo = args[args.length - 1];
@@ -1732,6 +1749,213 @@ test("confirmación RPA por webhook y marcado manual desde el panel", async () =
   );
 });
 
+
+test("procesar correo RPA: aplica por código, candidatos por almacén y 401 sin admin", async () => {
+  const env = crearEnv();
+  const cookie8005 = await loginAlmacen(env, "8005");
+  const creado = await crearPedido(env, cookie8005, "1600051", 25);
+  const correoExito = {
+    from: "Sistema RPA <robot1@mahou-sanmiguel.com>",
+    subject:
+      "P174. OAs pedidos materiales operaciones de venta | Respuesta " +
+      creado.codigo_pedido,
+    body:
+      "Hola,\n\nEl automatismo de P174. OAs pedidos materiales " +
+      "operaciones de venta ha finalizado de forma exitosa.\n\n" +
+      "Se adjunta el fichero modificado tras el tratamiento de todas " +
+      "las líneas con el resultado de la ejecución automática.",
+    adjuntos: [
+      `11122026_133000_TubQuim_8005_2026-12-11_${creado.codigo_pedido}_Respuesta.xlsx`,
+    ],
+  };
+
+  // Sin sesión de admin: 401 y no se aplica nada.
+  let res = await handleRequest(
+    peticion("/api/admin/rpa/procesar-correo", {
+      method: "POST",
+      body: correoExito,
+    }),
+    env,
+  );
+  assert.equal(res.status, 401);
+  assert.equal(env.DB.tablas.pedidos[0].rpa_estado, null);
+
+  const cookieAdmin = await cookieSesion("admin@example.com");
+  const procesar = (body) =>
+    handleRequest(
+      peticion("/api/admin/rpa/procesar-correo", {
+        method: "POST",
+        cookie: cookieAdmin,
+        body,
+      }),
+      env,
+    );
+
+  // Correo que no es del RPA: se analiza pero no se aplica.
+  res = await procesar({
+    from: "alguien@example.com",
+    subject: "Confirmación",
+    body: "Ha finalizado de forma exitosa.",
+    adjuntos: [],
+  });
+  assert.equal(res.status, 200);
+  let datos = await res.json();
+  assert.equal(datos.aplicado, false);
+  assert.equal(datos.analisis.es_rpa, false);
+  assert.equal(env.DB.tablas.pedidos[0].rpa_estado, null);
+
+  // Éxito con código en asunto/adjunto: confirma el pedido.
+  res = await procesar(correoExito);
+  assert.equal(res.status, 200);
+  datos = await res.json();
+  assert.equal(datos.aplicado, true);
+  assert.equal(datos.codigo_pedido, creado.codigo_pedido);
+  assert.equal(datos.rpa_estado, "confirmado");
+  assert.equal(datos.estado_visible, "confirmado_rpa");
+  assert.equal(env.DB.tablas.pedidos[0].rpa_estado, "confirmado");
+  assert.ok(
+    env.DB.tablas.pedido_eventos.some(
+      (e) => e.tipo === "rpa_confirmado" && /correo RPA P174/.test(e.detalle),
+    ),
+  );
+
+  // Reprocesar el mismo correo no duplica eventos.
+  const eventosAntes = env.DB.tablas.pedido_eventos.length;
+  res = await procesar(correoExito);
+  datos = await res.json();
+  assert.equal(datos.aplicado, false);
+  assert.equal(datos.ya_registrado, true);
+  assert.equal(env.DB.tablas.pedido_eventos.length, eventosAntes);
+
+  // Incidencias sin código pero con almacén en el adjunto: no aplica
+  // nada y propone los pedidos sin confirmación de ese almacén.
+  const cookie1234 = await loginAlmacen(env, "1234");
+  const candidato = await crearPedido(env, cookie1234);
+  res = await procesar({
+    from: "robot1@mahou-sanmiguel.com",
+    subject: "P174. OAs pedidos materiales operaciones de venta | Respuesta",
+    body:
+      "El automatismo P174. OAs pedidos materiales operaciones de " +
+      "venta ha finalizado y se han encontrado un total de 6 " +
+      "incidencia/s. Se adjunta el fichero modificado tras el " +
+      "tratamiento de todas las líneas.",
+    adjuntos: ["11122026_140000_TubQuim_1234_2026-12-11_Respuesta.xlsx"],
+  });
+  assert.equal(res.status, 200);
+  datos = await res.json();
+  assert.equal(datos.aplicado, false);
+  assert.equal(datos.analisis.resultado, "incidencia");
+  assert.equal(datos.analisis.incidencias, 6);
+  assert.equal(datos.analisis.almacen, "1234");
+  assert.deepEqual(
+    datos.candidatos.map((c) => c.codigo_pedido),
+    [candidato.codigo_pedido],
+  );
+  const filaCandidato = env.DB.tablas.pedidos.find(
+    (p) => p.codigo_pedido === candidato.codigo_pedido,
+  );
+  assert.equal(filaCandidato.rpa_estado, null);
+});
+
+test("procesar correo RPA con filas de respuesta guarda OA y resultado por línea", async () => {
+  const env = crearEnv();
+  const cookie = await loginAlmacen(env, "1234");
+  const resPedido = await handleRequest(
+    peticion("/api/orders", {
+      method: "POST",
+      cookie,
+      body: {
+        lineas: [
+          { codigo: "ABC123", cantidad: 10 },
+          { codigo: "DEF456", cantidad: 20 },
+        ],
+      },
+    }),
+    env,
+  );
+  assert.equal(resPedido.status, 201);
+  const creado = await resPedido.json();
+  const cookieAdmin = await cookieSesion("admin@example.com");
+  const procesar = (body) =>
+    handleRequest(
+      peticion("/api/admin/rpa/procesar-correo", {
+        method: "POST",
+        cookie: cookieAdmin,
+        body,
+      }),
+      env,
+    );
+  const base = {
+    from: "robot1@mahou-sanmiguel.com",
+    subject:
+      "P174. OAs pedidos materiales operaciones de venta | Respuesta " +
+      creado.codigo_pedido,
+    body:
+      "El automatismo de P174. OAs pedidos materiales operaciones " +
+      "de venta ha finalizado de forma exitosa.",
+    adjuntos: ["TubQuim_1234_2026-12-11_Respuesta.xlsx"],
+  };
+
+  // Una línea OK con OA y otra con error sin OA: incidencia, y la
+  // OA/resultado quedan guardados por línea.
+  let res = await procesar({
+    ...base,
+    filas_respuesta: [
+      { codigo_articulo: "ABC123", oa: 14131995, resultado: "OK" },
+      {
+        codigo_articulo: "DEF456",
+        oa: null,
+        resultado: "Error: no se ha creado la OA",
+      },
+    ],
+  });
+  assert.equal(res.status, 200);
+  let datos = await res.json();
+  assert.equal(datos.aplicado, true);
+  assert.equal(datos.rpa_estado, "incidencia");
+  assert.equal(datos.estado_visible, "incidencia_rpa");
+  assert.match(datos.rpa_detalle, /DEF456: Error: no se ha creado la OA/);
+  assert.match(datos.rpa_detalle, /OA generada\/s: 14131995/);
+  const porCodigo = Object.fromEntries(
+    env.DB.tablas.pedidos.map((p) => [p.codigo_material, p]),
+  );
+  assert.equal(porCodigo.ABC123.oa, "14131995");
+  assert.equal(porCodigo.ABC123.resultado_rpa, "OK");
+  assert.equal(porCodigo.DEF456.oa, null);
+  assert.equal(porCodigo.DEF456.resultado_rpa, "Error: no se ha creado la OA");
+
+  // La OA se ve en «Mis pedidos» (resumen y detalle).
+  res = await handleRequest(
+    peticion("/api/almacen/pedidos", { cookie }),
+    env,
+  );
+  datos = await res.json();
+  assert.deepEqual(datos.pedidos[0].oas, ["14131995"]);
+  res = await handleRequest(
+    peticion(`/api/almacen/pedidos/${creado.codigo_pedido}`, { cookie }),
+    env,
+  );
+  datos = await res.json();
+  assert.equal(datos.pedido.lineas[0].oa, "14131995");
+  assert.equal(datos.pedido.lineas[0].resultado_rpa, "OK");
+  assert.equal(datos.pedido.lineas[1].resultado_rpa, "Error: no se ha creado la OA");
+
+  // Respuesta corregida con todas las líneas OK y OA (puede repetirse
+  // la misma OA en varias líneas): pasa a confirmado.
+  res = await procesar({
+    ...base,
+    filas_respuesta: [
+      { codigo_articulo: "ABC123", oa: "14131995", resultado: "OK" },
+      { codigo_articulo: "DEF456", oa: "14131995", resultado: "OK" },
+    ],
+  });
+  datos = await res.json();
+  assert.equal(datos.aplicado, true);
+  assert.equal(datos.rpa_estado, "confirmado");
+  assert.equal(porCodigo.DEF456.oa, "14131995");
+  assert.equal(porCodigo.DEF456.resultado_rpa, "OK");
+});
+
 test("mis pedidos: solo los del almacén, con estado y detalle", async () => {
   const env = crearEnv();
   const cookie1234 = await loginAlmacen(env, "1234");
@@ -1792,7 +2016,8 @@ test("salud admin: contadores de incidencias y sin confirmación 48 h", async ()
     descripcion: "Tubo", proveedor: "P", ob_value: "OB", cantidad: 10,
     estado: "pendiente", email_enviado_at: null, email_error: null,
     email_message_id: null, email_entregado_at: null,
-    rpa_estado: null, rpa_detalle: null, rpa_at: null, ...extra,
+    rpa_estado: null, rpa_detalle: null, rpa_at: null,
+        oa: null, resultado_rpa: null, ...extra,
   });
   env.DB.tablas.pedidos.push(
     fila({ email_error: "sin_configurar" }), // pendiente con error
