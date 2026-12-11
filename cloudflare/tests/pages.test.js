@@ -29,3 +29,35 @@ test("el guardado de material sigue enviando los almacenes marcados", () => {
   assert.match(html, /#m-almacenes input:checked/);
   assert.match(html, /almacenes: seleccionados/);
 });
+
+test("la página pública pide almacén y contraseña y permite varios artículos", async () => {
+  const { publicPage } = await import("../src/pages.js");
+  const html = publicPage("PETICIÓN DE MATERIALES");
+  assert.match(html, /id="form-login-almacen"/);
+  assert.match(html, /id="login-almacen"[^>]*maxlength="4"/);
+  assert.match(html, /id="login-password" type="password"/);
+  assert.match(html, />Entrar</);
+  assert.match(html, /\/api\/almacen\/login/);
+  assert.match(html, /\/api\/almacen\/sesion/);
+  assert.match(html, /\/api\/almacen\/logout/);
+  assert.match(html, /Salir \/ cambiar almacén/);
+  assert.match(html, /id="buscar-articulo" type="search"/);
+  assert.match(html, /id="lista-articulos"/);
+  assert.match(html, /data-sumar/);
+  assert.match(html, /data-restar/);
+  assert.match(html, /id="resumen"/);
+  assert.match(html, /id="confirmar"[^>]*disabled>Confirmar pedido</);
+  assert.match(html, /lineas: seleccionadas\(\)\.map/);
+  assert.match(html, /id="otro-pedido"[^>]*>Hacer otro pedido</);
+  // El almacén ya no se elige en un desplegable ni se manda en el pedido.
+  assert.doesNotMatch(html, /<select id="almacen">/);
+});
+
+test("el panel permite cambiar la contraseña de almacenes y muestra el grupo", () => {
+  const html = adminPage("PETICIÓN DE MATERIALES");
+  assert.match(html, /Contraseña de almacenes/);
+  assert.match(html, /id="form-almacen-password"/);
+  assert.match(html, /\/api\/admin\/almacen-password/);
+  assert.match(html, /<th>Pedido<\/th>/);
+  assert.match(html, /p\.grupo/);
+});
