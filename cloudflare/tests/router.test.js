@@ -22,11 +22,23 @@ function crearDbFalsa() {
         codigo: "BLOQ1", descripcion: "Material bloqueado", proveedor: "Proveedor SA",
         ob_value: "", multiplo: 1, maximo: 10, bloqueado: 1,
       },
+      {
+        codigo: "XYZ789", descripcion: "Solo para el otro almacén", proveedor: "Proveedor SA",
+        ob_value: "OB-2", multiplo: 1, maximo: 10, bloqueado: 0,
+      },
+      {
+        codigo: "DEF456", descripcion: "Segundo material", proveedor: "Proveedor SA",
+        ob_value: "OB-1", multiplo: 10, maximo: 100, bloqueado: 0,
+      },
     ],
     materiales_almacenes: [
       { codigo_material: "ABC123", almacen: "1234" },
       { codigo_material: "BLOQ1", almacen: "1234" },
+      { codigo_material: "DEF456", almacen: "1234" },
+      { codigo_material: "XYZ789", almacen: "5678" },
     ],
+    configuracion: [],
+    intentos_almacen: [],
     disclaimers: [{ id: 1, texto: "Texto de aviso" }],
     pedidos: [],
     admins: [
@@ -46,11 +58,52 @@ function crearDbFalsa() {
 
   function ejecutar(sql, args) {
     const s = sql.replace(/\s+/g, " ").trim();
-    if (s.startsWith("SELECT codigo, descripcion FROM direcciones")) {
+    if (s.startsWith("SELECT codigo, descripcion FROM direcciones ORDER")) {
       return { all: [...tablas.direcciones] };
     }
     if (s.startsWith("SELECT codigo FROM direcciones WHERE")) {
       return { first: tablas.direcciones.find((d) => d.codigo === args[0]) ?? null };
+    }
+    if (s.startsWith("SELECT codigo, descripcion FROM direcciones WHERE")) {
+      return { first: tablas.direcciones.find((d) => d.codigo === args[0]) ?? null };
+    }
+    if (s.startsWith("SELECT valor FROM configuracion WHERE")) {
+      return { first: tablas.configuracion.find((c) => c.clave === args[0]) ?? null };
+    }
+    if (s.startsWith("INSERT INTO configuracion")) {
+      const fila = { clave: args[0], valor: args[1], updated_at: args[2] };
+      const idx = tablas.configuracion.findIndex((c) => c.clave === args[0]);
+      if (idx >= 0) tablas.configuracion[idx] = fila;
+      else tablas.configuracion.push(fila);
+      return { run: { meta: {} } };
+    }
+    if (s.startsWith("SELECT fallos, bloqueado_hasta FROM intentos_almacen")) {
+      return { first: tablas.intentos_almacen.find((i) => i.almacen === args[0]) ?? null };
+    }
+    if (s.startsWith("INSERT INTO intentos_almacen")) {
+      const fila = { almacen: args[0], fallos: args[1], bloqueado_hasta: args[2] };
+      const idx = tablas.intentos_almacen.findIndex((i) => i.almacen === args[0]);
+      if (idx >= 0) tablas.intentos_almacen[idx] = fila;
+      else tablas.intentos_almacen.push(fila);
+      return { run: { meta: {} } };
+    }
+    if (s === "DELETE FROM intentos_almacen") {
+      tablas.intentos_almacen = [];
+      return { run: { meta: {} } };
+    }
+    if (s.startsWith("DELETE FROM intentos_almacen WHERE")) {
+      tablas.intentos_almacen = tablas.intentos_almacen.filter((i) => i.almacen !== args[0]);
+      return { run: { meta: {} } };
+    }
+    if (s.startsWith("SELECT m.* FROM materiales m JOIN")) {
+      const permitidos = new Set(
+        tablas.materiales_almacenes
+          .filter((r) => r.almacen === args[0])
+          .map((r) => r.codigo_material),
+      );
+      return {
+        all: tablas.materiales.filter((m) => !m.bloqueado && permitidos.has(m.codigo)),
+      };
     }
     if (s.startsWith("SELECT * FROM materiales WHERE bloqueado")) {
       return { all: tablas.materiales.filter((m) => !m.bloqueado) };
@@ -87,7 +140,7 @@ function crearDbFalsa() {
       tablas.pedidos.push({
         id, fecha: args[0], almacen: args[1], codigo_material: args[2],
         descripcion: args[3], proveedor: args[4], ob_value: args[5],
-        cantidad: args[6], estado: "pendiente",
+        cantidad: args[6], grupo: args[7] ?? null, estado: "pendiente",
       });
       return { run: { meta: { last_row_id: id } } };
     }
@@ -252,6 +305,7 @@ function crearEnv() {
     GOOGLE_CLIENT_ID: "cliente-de-prueba",
     GOOGLE_CLIENT_SECRET: "secreto-google-de-prueba",
     INITIAL_ADMIN_EMAIL: "jefe@example.com",
+    WAREHOUSE_PASSWORD: "clave-comun-de-prueba",
   };
 }
 
@@ -274,63 +328,329 @@ async function cookieSesion(email) {
   return `session=${await createSessionValue(email, SECRET)}`;
 }
 
-test("GET /api/catalog devuelve almacenes, materiales disponibles y disclaimer", async () => {
+// ---------- Login de almacén y pedidos de varias líneas ----------
+
+async function loginAlmacen(env, almacen = "1234", password = "clave-comun-de-prueba") {
+  const res = await handleRequest(
+    peticion("/api/almacen/login", { method: "POST", body: { almacen, password } }),
+    env,
+  );
+  assert.equal(res.status, 200, `login almacén ${almacen}`);
+  return res.headers.get("Set-Cookie").split(";")[0];
+}
+
+test("login de almacén correcto crea sesión y /api/almacen/sesion la reconoce", async () => {
   const env = crearEnv();
-  const res = await handleRequest(peticion("/api/catalog"), env);
+  const sinSesion = await handleRequest(peticion("/api/almacen/sesion"), env);
+  assert.equal(sinSesion.status, 401);
+
+  const res = await handleRequest(
+    peticion("/api/almacen/login", {
+      method: "POST",
+      body: { almacen: "1234", password: "clave-comun-de-prueba" },
+    }),
+    env,
+  );
   assert.equal(res.status, 200);
-  const datos = await res.json();
-  assert.equal(datos.almacenes.length, 2);
-  assert.deepEqual(datos.materiales.map((m) => m.codigo), ["ABC123"]); // sin el bloqueado
-  assert.deepEqual(datos.materiales[0].almacenes, ["1234"]);
-  assert.equal(datos.disclaimer, "Texto de aviso");
+  assert.deepEqual(await res.json(), {
+    ok: true, almacen: "1234", descripcion: "Almacén central",
+  });
+  const setCookie = res.headers.get("Set-Cookie");
+  assert.ok(setCookie.startsWith("almacen_session="));
+  assert.ok(setCookie.includes("HttpOnly"));
+  assert.ok(setCookie.includes("Secure"));
+  assert.ok(setCookie.includes("SameSite=Lax"));
+
+  const cookie = setCookie.split(";")[0];
+  const sesion = await handleRequest(peticion("/api/almacen/sesion", { cookie }), env);
+  assert.equal(sesion.status, 200);
+  assert.deepEqual(await sesion.json(), { almacen: "1234", descripcion: "Almacén central" });
+
+  // La sesión de almacén no sirve como sesión de administrador.
+  const admin = await handleRequest(peticion("/api/admin/me", { cookie }), env);
+  assert.equal(admin.status, 401);
+
+  // Logout: borra la cookie.
+  const logout = await handleRequest(
+    peticion("/api/almacen/logout", { method: "POST", cookie, body: {} }),
+    env,
+  );
+  assert.equal(logout.status, 200);
+  assert.ok(logout.headers.get("Set-Cookie").includes("Max-Age=0"));
 });
 
-test("POST /api/orders válido registra el pedido y devuelve su id", async () => {
+test("login de almacén incorrecto: mismo 401 genérico falle lo que falle", async () => {
   const env = crearEnv();
+  const casos = [
+    { almacen: "1234", password: "clave-equivocada" }, // contraseña mal
+    { almacen: "9999", password: "clave-comun-de-prueba" }, // almacén no existe
+    { almacen: "abc", password: "clave-comun-de-prueba" }, // formato mal
+    { almacen: "", password: "" },
+  ];
+  for (const body of casos) {
+    const res = await handleRequest(
+      peticion("/api/almacen/login", { method: "POST", body }),
+      env,
+    );
+    assert.equal(res.status, 401, JSON.stringify(body));
+    assert.deepEqual((await res.json()).errores, ["Almacén o contraseña incorrectos."]);
+    assert.equal(res.headers.get("Set-Cookie"), null);
+  }
+  const sinCsrf = await handleRequest(
+    peticion("/api/almacen/login", {
+      method: "POST",
+      csrf: false,
+      body: { almacen: "1234", password: "clave-comun-de-prueba" },
+    }),
+    env,
+  );
+  assert.equal(sinCsrf.status, 403);
+});
+
+test("tras 5 fallos el almacén se bloquea 15 minutos y acertar reinicia", async () => {
+  const env = crearEnv();
+  const intentar = (password) =>
+    handleRequest(
+      peticion("/api/almacen/login", {
+        method: "POST",
+        body: { almacen: "1234", password },
+      }),
+      env,
+    );
+  for (let i = 0; i < 4; i++) assert.equal((await intentar("mala")).status, 401);
+  assert.equal((await intentar("mala")).status, 429);
+  // Ni con la contraseña correcta se entra durante el bloqueo.
+  assert.equal((await intentar("clave-comun-de-prueba")).status, 429);
+  // Otro almacén no queda bloqueado.
+  await loginAlmacen(env, "5678");
+
+  const fila = env.DB.tablas.intentos_almacen.find((i) => i.almacen === "1234");
+  assert.ok(fila.bloqueado_hasta);
+  fila.bloqueado_hasta = new Date(Date.now() - 1000).toISOString();
+  assert.equal((await intentar("mala")).status, 401); // no rebloquea al instante
+  assert.equal((await intentar("clave-comun-de-prueba")).status, 200);
+  assert.equal(
+    env.DB.tablas.intentos_almacen.some((i) => i.almacen === "1234"),
+    false,
+  );
+});
+
+test("GET /api/catalog exige sesión y solo trae lo permitido para ese almacén", async () => {
+  const env = crearEnv();
+  const sinSesion = await handleRequest(peticion("/api/catalog"), env);
+  assert.equal(sinSesion.status, 401);
+
+  const cookie = await loginAlmacen(env, "1234");
+  const res = await handleRequest(peticion("/api/catalog", { cookie }), env);
+  assert.equal(res.status, 200);
+  const datos = await res.json();
+  assert.deepEqual(datos.almacen, { codigo: "1234", descripcion: "Almacén central" });
+  // Sin el bloqueado y sin el que solo puede pedir el otro almacén.
+  assert.deepEqual(datos.materiales.map((m) => m.codigo), ["ABC123", "DEF456"]);
+  assert.equal(datos.materiales[0].ob, "OB-1");
+  assert.equal(datos.materiales[0].multiplo, 5);
+  assert.equal(datos.disclaimer, "Texto de aviso");
+  // Ya no se expone la lista de almacenes.
+  assert.equal(datos.almacenes, undefined);
+});
+
+test("POST /api/orders con varias líneas registra todas con el mismo grupo", async () => {
+  const env = crearEnv();
+  const cookie = await loginAlmacen(env, "1234");
   const res = await handleRequest(
     peticion("/api/orders", {
       method: "POST",
-      body: { almacen: "1234", codigo_material: " abc123 ", cantidad: 15 },
+      cookie,
+      body: {
+        lineas: [
+          { codigo: " abc123 ", cantidad: 15 },
+          { codigo: "DEF456", cantidad: 20 },
+        ],
+      },
     }),
     env,
   );
   assert.equal(res.status, 201);
   const datos = await res.json();
-  assert.equal(datos.id, 1);
-  assert.equal(env.DB.tablas.pedidos.length, 1);
-  assert.equal(env.DB.tablas.pedidos[0].cantidad, 15);
-  assert.equal(env.DB.tablas.pedidos[0].estado, "pendiente");
+  assert.equal(datos.almacen, "1234");
+  assert.equal(datos.total_lineas, 2);
+  assert.ok(datos.grupo);
+  assert.deepEqual(
+    datos.lineas.map((l) => [l.codigo, l.cantidad]),
+    [["ABC123", 15], ["DEF456", 20]],
+  );
+  assert.equal(env.DB.tablas.pedidos.length, 2);
+  assert.ok(env.DB.tablas.pedidos.every((p) => p.grupo === datos.grupo));
+  assert.ok(env.DB.tablas.pedidos.every((p) => p.almacen === "1234"));
+  assert.ok(env.DB.tablas.pedidos.every((p) => p.estado === "pendiente"));
 });
 
-test("POST /api/orders inválido devuelve los errores de core.py", async () => {
+test("si una línea del pedido falla no se registra ninguna", async () => {
   const env = crearEnv();
+  const cookie = await loginAlmacen(env, "1234");
   const casos = [
-    [{ almacen: "1234", codigo_material: "ABC123", cantidad: 12 }, "La cantidad debe ser múltiplo de 5."],
-    [{ almacen: "1234", codigo_material: "ABC123", cantidad: 55 }, "La cantidad máxima permitida es 50."],
-    [{ almacen: "5678", codigo_material: "ABC123", cantidad: 10 }, "Material no permitido para este almacén."],
-    [{ almacen: "1234", codigo_material: "BLOQ1", cantidad: 5 }, "Material bloqueado."],
-    [{ almacen: "1234", codigo_material: "NOPE", cantidad: 5 }, "Material inexistente."],
+    [
+      [{ codigo: "ABC123", cantidad: 10 }, { codigo: "DEF456", cantidad: 15 }],
+      "DEF456: La cantidad debe ser múltiplo de 10.",
+    ],
+    [
+      [{ codigo: "ABC123", cantidad: 55 }],
+      "ABC123: La cantidad máxima permitida es 50.",
+    ],
+    [
+      [{ codigo: "XYZ789", cantidad: 5 }],
+      "XYZ789: material no permitido para este almacén.",
+    ],
+    [[{ codigo: "BLOQ1", cantidad: 5 }], "BLOQ1: material bloqueado."],
+    [[{ codigo: "NOPE", cantidad: 5 }], "NOPE: material inexistente."],
+    [
+      [{ codigo: "ABC123", cantidad: 10 }, { codigo: "ABC123", cantidad: 5 }],
+      "ABC123: artículo repetido en el pedido.",
+    ],
+    [[{ codigo: "ABC123", cantidad: 2.5 }], "ABC123: la cantidad debe ser un número entero."],
   ];
-  for (const [body, mensaje] of casos) {
-    const res = await handleRequest(peticion("/api/orders", { method: "POST", body }), env);
+  for (const [lineas, mensaje] of casos) {
+    const res = await handleRequest(
+      peticion("/api/orders", { method: "POST", cookie, body: { lineas } }),
+      env,
+    );
     assert.equal(res.status, 400, mensaje);
-    const datos = await res.json();
-    assert.ok(datos.errores.includes(mensaje), `esperaba "${mensaje}" en ${datos.errores}`);
+    assert.ok((await res.json()).errores.includes(mensaje), mensaje);
   }
+  for (const body of [{ lineas: [] }, {}, { lineas: "no" }]) {
+    const res = await handleRequest(
+      peticion("/api/orders", { method: "POST", cookie, body }),
+      env,
+    );
+    assert.equal(res.status, 400, JSON.stringify(body));
+  }
+  const muchas = Array.from({ length: 51 }, (_, i) => ({ codigo: `M${i}`, cantidad: 1 }));
+  const resMuchas = await handleRequest(
+    peticion("/api/orders", { method: "POST", cookie, body: { lineas: muchas } }),
+    env,
+  );
+  assert.equal(resMuchas.status, 400);
   assert.equal(env.DB.tablas.pedidos.length, 0);
+});
+
+test("el almacén del pedido sale de la sesión, no del cuerpo", async () => {
+  const env = crearEnv();
+  const cookie = await loginAlmacen(env, "1234");
+  // Aunque el cuerpo diga otro almacén, se registra el de la sesión…
+  const res = await handleRequest(
+    peticion("/api/orders", {
+      method: "POST",
+      cookie,
+      body: { almacen: "5678", lineas: [{ codigo: "ABC123", cantidad: 10 }] },
+    }),
+    env,
+  );
+  assert.equal(res.status, 201);
+  assert.equal(env.DB.tablas.pedidos[0].almacen, "1234");
+  // …y un artículo solo permitido en el otro almacén sigue rechazado.
+  const prohibido = await handleRequest(
+    peticion("/api/orders", {
+      method: "POST",
+      cookie,
+      body: { almacen: "5678", lineas: [{ codigo: "XYZ789", cantidad: 5 }] },
+    }),
+    env,
+  );
+  assert.equal(prohibido.status, 400);
+  // Sin sesión no hay pedido, diga lo que diga el cuerpo.
+  const sinSesion = await handleRequest(
+    peticion("/api/orders", {
+      method: "POST",
+      body: { almacen: "1234", lineas: [{ codigo: "ABC123", cantidad: 10 }] },
+    }),
+    env,
+  );
+  assert.equal(sinSesion.status, 401);
+});
+
+test("el formato antiguo de una línea sigue funcionando con sesión", async () => {
+  const env = crearEnv();
+  const cookie = await loginAlmacen(env, "1234");
+  const res = await handleRequest(
+    peticion("/api/orders", {
+      method: "POST",
+      cookie,
+      body: { almacen: "5678", codigo_material: "ABC123", cantidad: 15 },
+    }),
+    env,
+  );
+  assert.equal(res.status, 201);
+  const datos = await res.json();
+  assert.equal(datos.total_lineas, 1);
+  assert.equal(env.DB.tablas.pedidos[0].almacen, "1234");
+  assert.equal(env.DB.tablas.pedidos[0].cantidad, 15);
 });
 
 test("POST /api/orders sin cabeceras anti-CSRF devuelve 403", async () => {
   const env = crearEnv();
+  const cookie = await loginAlmacen(env, "1234");
   const res = await handleRequest(
     peticion("/api/orders", {
       method: "POST",
       csrf: false,
-      body: { almacen: "1234", codigo_material: "ABC123", cantidad: 10 },
+      cookie,
+      body: { lineas: [{ codigo: "ABC123", cantidad: 10 }] },
     }),
     env,
   );
   assert.equal(res.status, 403);
+});
+
+test("un admin cambia la contraseña común y manda sobre el secret", async () => {
+  const env = crearEnv();
+  // Sin sesión de admin: 401.
+  const sinSesion = await handleRequest(
+    peticion("/api/admin/almacen-password", {
+      method: "POST",
+      body: { password: "nueva-clave-comun", password_confirm: "nueva-clave-comun" },
+    }),
+    env,
+  );
+  assert.equal(sinSesion.status, 401);
+
+  const cookieAdmin = await cookieSesion("admin@example.com");
+  // Demasiado corta o sin coincidir: 400.
+  for (const body of [
+    { password: "corta", password_confirm: "corta" },
+    { password: "nueva-clave-comun", password_confirm: "otra-clave-comun" },
+  ]) {
+    const mal = await handleRequest(
+      peticion("/api/admin/almacen-password", { method: "POST", cookie: cookieAdmin, body }),
+      env,
+    );
+    assert.equal(mal.status, 400);
+  }
+
+  const res = await handleRequest(
+    peticion("/api/admin/almacen-password", {
+      method: "POST",
+      cookie: cookieAdmin,
+      body: { password: "nueva-clave-comun", password_confirm: "nueva-clave-comun" },
+    }),
+    env,
+  );
+  assert.equal(res.status, 200);
+  // En la BD solo va el hash, nunca la contraseña en claro.
+  const fila = env.DB.tablas.configuracion.find((c) => c.clave === "almacen_password_hash");
+  assert.ok(fila);
+  assert.ok(fila.valor.startsWith("pbkdf2$"));
+  assert.ok(!fila.valor.includes("nueva-clave-comun"));
+
+  // La contraseña del secret ya no sirve; la nueva sí.
+  const vieja = await handleRequest(
+    peticion("/api/almacen/login", {
+      method: "POST",
+      body: { almacen: "1234", password: "clave-comun-de-prueba" },
+    }),
+    env,
+  );
+  assert.equal(vieja.status, 401);
+  await loginAlmacen(env, "1234", "nueva-clave-comun");
 });
 
 test("/api/admin/* sin sesión devuelve 401", async () => {
