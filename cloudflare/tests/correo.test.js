@@ -8,6 +8,7 @@ import { generarExcelPedido } from "../src/excel.js";
 
 const PEDIDO = {
   almacen: "8005",
+  codigo_pedido: "MSM-20261211-8005-0001",
   descripcion: "Almacén especial de prueba",
   fecha: "2026-12-11",
   lineas: [
@@ -24,8 +25,9 @@ test("asunto y cuerpo con el resumen de líneas", () => {
   const { asunto, cuerpo } = componerCorreoPedido(PEDIDO);
   assert.equal(
     asunto,
-    "Pedido de materiales almacén 8005 - Almacén especial de prueba",
+    "Pedido MSM-20261211-8005-0001 · Almacén 8005 - Almacén especial de prueba",
   );
+  assert.match(cuerpo, /Código de pedido: MSM-20261211-8005-0001/);
   assert.match(cuerpo, /1600051 · PYTHON A2 Inund 2 P · cantidad 25/);
   assert.match(cuerpo, /proveedor 564689 · OB 14002291/);
   assert.match(cuerpo, /Se adjunta el Excel/);
@@ -80,7 +82,7 @@ test("envío correcto: llama a Brevo con adjunto base64 y destinatario por defec
     name: "Petición de Materiales",
   });
   assert.deepEqual(cuerpo.to, [{ email: "dvictoresg@mahou-sanmiguel.com" }]);
-  assert.match(cuerpo.subject, /Pedido de materiales almacén 8005/);
+  assert.match(cuerpo.subject, /Pedido MSM-20261211-8005-0001 · Almacén 8005/);
   assert.match(cuerpo.textContent, /PYTHON A2 Inund 2 P/);
   assert.equal(cuerpo.attachment.length, 1);
   assert.equal(cuerpo.attachment[0].name, NOMBRE);
