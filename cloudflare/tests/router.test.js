@@ -64,6 +64,7 @@ function crearDbFalsa() {
     pedidos: [],
     pedido_codigos: [],
     pedido_eventos: [],
+    incidencias: [],
     admins: [
       {
         email: "jefe@example.com", role: "superadmin", created_at: "2026-01-01T00:00:00.000Z",
@@ -79,6 +80,7 @@ function crearDbFalsa() {
   };
   let siguientePedidoId = 1;
   let siguienteEventoId = 1;
+  let siguienteIncidenciaId = 1;
 
   function ejecutar(sql, args) {
     const s = sql.replace(/\s+/g, " ").trim();
@@ -260,6 +262,54 @@ function crearDbFalsa() {
           if (valor === "?") pedido[columna] = args[i++];
           else if (valor === "NULL") pedido[columna] = null;
           else pedido[columna] = valor.replace(/^'|'$/g, "");
+        }
+      }
+      return { run: { meta: {} } };
+    }
+    if (s.startsWith("INSERT INTO incidencias")) {
+      const id = siguienteIncidenciaId++;
+      tablas.incidencias.push({
+        id, codigo_pedido: args[0], grupo: args[1], almacen: args[2],
+        tipo: args[3], texto: args[4], contacto_email: args[5],
+        contacto_telefono: args[6], estado: "abierta",
+        created_at: args[7], resuelta_at: null,
+        email_enviado_at: null, email_error: null,
+      });
+      return { run: { meta: { last_row_id: id } } };
+    }
+    if (s.startsWith("SELECT * FROM incidencias WHERE almacen")) {
+      return {
+        all: [...tablas.incidencias]
+          .filter((i) => i.almacen === args[0] && i.estado === "abierta")
+          .reverse(),
+      };
+    }
+    if (s.startsWith("SELECT * FROM incidencias WHERE estado")) {
+      return {
+        all: [...tablas.incidencias]
+          .filter((i) => i.estado === "abierta")
+          .reverse()
+          .slice(0, args[0]),
+      };
+    }
+    if (s.startsWith("SELECT * FROM incidencias WHERE id")) {
+      return { first: tablas.incidencias.find((i) => i.id === args[0]) ?? null };
+    }
+    if (s.startsWith("SELECT * FROM incidencias")) {
+      return { all: [...tablas.incidencias].reverse().slice(0, args[0]) };
+    }
+    if (s.startsWith("UPDATE incidencias SET")) {
+      const fila = tablas.incidencias.find((i) => i.id === args[args.length - 1]);
+      if (fila) {
+        const asignaciones = s
+          .slice("UPDATE incidencias SET ".length, s.lastIndexOf(" WHERE id = ?"))
+          .split(", ");
+        let i = 0;
+        for (const asignacion of asignaciones) {
+          const [columna, valor] = asignacion.split(" = ");
+          if (valor === "?") fila[columna] = args[i++];
+          else if (valor === "NULL") fila[columna] = null;
+          else fila[columna] = valor.replace(/^'|'$/g, "");
         }
       }
       return { run: { meta: {} } };
@@ -2047,9 +2097,358 @@ test("salud admin: contadores de incidencias y sin confirmación 48 h", async ()
     rebotados: 1,
     incidencias_rpa: 1,
     sin_confirmacion_48h: 1,
+    incidencias_abiertas: 0,
   });
   assert.equal(salud.pedidos.rebotados[0].estado_visible, "incidencia_correo");
   assert.equal(salud.pedidos.sin_confirmacion_48h[0].codigo_pedido,
     "MSM-20261211-1234-0004");
   assert.ok(salud.generado_at);
+});
+
+// ---------- Incidencias abiertas por el almacén ----------
+
+const CONTACTO = {
+  contacto_email: "Persona@Example.com",
+  contacto_telefono: "+34 612 345 678",
+};
+
+async function abrirIncidencia(env, cookie, codigo, body) {
+  return handleRequest(
+    peticion(`/api/almacen/pedidos/${codigo}/incidencias`, {
+      method: "POST",
+      cookie,
+      body,
+    }),
+    env,
+  );
+}
+
+test("incidencia: tipos válidos, contacto obligatorio y correo con CC al contacto", async () => {
+  const env = crearEnv();
+  env.BREVO_API_KEY = "clave-de-prueba";
+  env.EMAIL_FROM = "pedidos@example.com";
+  const cookie = await loginAlmacen(env, "1234");
+  const pedido = await conFetchSimulado(
+    async () => new Response("{}", { status: 201 }),
+    () => crearPedido(env, cookie),
+  );
+
+  const correos = [];
+  const datos = await conFetchSimulado(
+    async (url, opciones) => {
+      correos.push(JSON.parse(opciones.body));
+      return new Response("{}", { status: 201 });
+    },
+    async () => {
+      const res = await abrirIncidencia(env, cookie, pedido.codigo_pedido, {
+        tipo: "retraso",
+        ...CONTACTO,
+      });
+      assert.equal(res.status, 201);
+      return res.json();
+    },
+  );
+  assert.equal(datos.correo_enviado, true);
+  assert.equal(datos.incidencia.tipo, "retraso");
+  assert.equal(datos.incidencia.tipo_etiqueta, "Retraso en el pedido");
+  assert.equal(datos.incidencia.estado, "abierta");
+  assert.equal(datos.incidencia.contacto_email, "persona@example.com");
+  assert.equal(datos.incidencia.contacto_telefono, "+34612345678");
+  assert.equal(env.DB.tablas.incidencias.length, 1);
+  assert.ok(env.DB.tablas.incidencias[0].email_enviado_at);
+  assert.ok(
+    env.DB.tablas.pedido_eventos.some((e) => e.tipo === "incidencia_usuario"),
+  );
+
+  // Correo: destinatario de pedidos por defecto, CC y replyTo al
+  // contacto, y toda la información en el cuerpo.
+  assert.equal(correos.length, 1);
+  assert.deepEqual(correos[0].to, [{ email: "dvictoresg@mahou-sanmiguel.com" }]);
+  assert.deepEqual(correos[0].cc, [{ email: "persona@example.com" }]);
+  assert.equal(correos[0].replyTo.email, "persona@example.com");
+  assert.equal(
+    correos[0].subject,
+    `Incidencia Retraso en el pedido · Pedido ${pedido.codigo_pedido} · Almacén 1234`,
+  );
+  assert.match(correos[0].textContent, new RegExp(`Código de pedido: ${pedido.codigo_pedido}`));
+  assert.match(correos[0].textContent, /Almacén: 1234 - Almacén central/);
+  assert.match(correos[0].textContent, /Tipo de incidencia: Retraso en el pedido/);
+  assert.match(correos[0].textContent, /Correo de contacto: persona@example\.com/);
+  assert.match(correos[0].textContent, /Teléfono de contacto: \+34612345678/);
+  assert.match(correos[0].textContent, /Fecha de la incidencia: /);
+  assert.match(correos[0].textContent, /Fecha del pedido: /);
+  assert.match(correos[0].textContent, /- ABC123 · cantidad 10/);
+  assert.equal(correos[0].attachment, undefined);
+
+  // El almacén ve la incidencia abierta en su pedido.
+  const lista = await (
+    await handleRequest(peticion("/api/almacen/pedidos", { cookie }), env)
+  ).json();
+  assert.equal(lista.pedidos[0].incidencia_abierta, true);
+  assert.equal(lista.pedidos[0].incidencias_abiertas, 1);
+});
+
+test("incidencia: validación de tipo, texto y contacto", async () => {
+  const env = crearEnv();
+  const cookie = await loginAlmacen(env, "1234");
+  const pedido = await crearPedido(env, cookie);
+  const casos = [
+    [{ tipo: "inventado", ...CONTACTO }, /Elige un tipo de incidencia/],
+    [{ tipo: "otras", ...CONTACTO }, /Escribe tu consulta/],
+    [
+      { tipo: "otras", texto: "x".repeat(51), ...CONTACTO },
+      /no puede superar los 50 caracteres/,
+    ],
+    [
+      { tipo: "cancelar", texto: "porque sí", ...CONTACTO },
+      /solo se admite en «Otras consultas»/,
+    ],
+    [{ tipo: "retraso" }, /correo de contacto válido/],
+    [
+      { tipo: "retraso", contacto_email: "no-es-correo", contacto_telefono: "612345678" },
+      /correo de contacto válido/,
+    ],
+    [
+      { tipo: "retraso", contacto_email: "a@example.com" },
+      /teléfono de contacto válido/,
+    ],
+    [
+      { tipo: "retraso", contacto_email: "a@example.com", contacto_telefono: "12345" },
+      /teléfono de contacto válido/,
+    ],
+    [
+      { tipo: "retraso", contacto_email: "a@example.com", contacto_telefono: "+33 612345678" },
+      /teléfono de contacto válido/,
+    ],
+  ];
+  for (const [body, patron] of casos) {
+    const res = await abrirIncidencia(env, cookie, pedido.codigo_pedido, body);
+    assert.equal(res.status, 400, JSON.stringify(body));
+    assert.match((await res.json()).errores.join(" "), patron);
+  }
+  assert.equal(env.DB.tablas.incidencias.length, 0);
+
+  // «Otras consultas» con texto de 50 caracteres y teléfono sin
+  // prefijo: válida (sin correo configurado, queda registrada).
+  const res = await abrirIncidencia(env, cookie, pedido.codigo_pedido, {
+    tipo: "Otras consultas",
+    texto: "x".repeat(50),
+    contacto_email: "a@example.com",
+    contacto_telefono: "612 345 678",
+  });
+  assert.equal(res.status, 201);
+  const datos = await res.json();
+  assert.equal(datos.incidencia.tipo, "otras");
+  assert.equal(datos.incidencia.contacto_telefono, "612345678");
+  // Sin BREVO configurado el aviso no sale, pero no se pierde.
+  assert.equal(datos.correo_enviado, false);
+  assert.match(datos.mensaje, /el administrador la verá en el panel/);
+  assert.equal(env.DB.tablas.incidencias[0].email_error, "sin_configurar");
+});
+
+test("incidencia: pedido de otro almacén 404 y sin sesión 401", async () => {
+  const env = crearEnv();
+  const cookie = await loginAlmacen(env, "1234");
+  const cookieOtro = await loginAlmacen(env, "5678");
+  const pedido = await crearPedido(env, cookie);
+  const ajeno = await abrirIncidencia(env, cookieOtro, pedido.codigo_pedido, {
+    tipo: "retraso",
+    ...CONTACTO,
+  });
+  assert.equal(ajeno.status, 404);
+  const sinSesion = await handleRequest(
+    peticion(`/api/almacen/pedidos/${pedido.codigo_pedido}/incidencias`, {
+      method: "POST",
+      body: { tipo: "retraso", ...CONTACTO },
+    }),
+    env,
+  );
+  assert.equal(sinSesion.status, 401);
+  assert.equal(env.DB.tablas.incidencias.length, 0);
+});
+
+test("incidencia: fallo de correo no pierde la incidencia", async () => {
+  const env = crearEnv();
+  env.BREVO_API_KEY = "clave-de-prueba";
+  env.EMAIL_FROM = "pedidos@example.com";
+  const cookie = await loginAlmacen(env, "1234");
+  const pedido = await conFetchSimulado(
+    async () => new Response("{}", { status: 201 }),
+    () => crearPedido(env, cookie),
+  );
+  const datos = await conFetchSimulado(
+    async () => new Response('{"message":"error"}', { status: 500 }),
+    async () => {
+      const res = await abrirIncidencia(env, cookie, pedido.codigo_pedido, {
+        tipo: "sistema",
+        ...CONTACTO,
+      });
+      assert.equal(res.status, 201);
+      return res.json();
+    },
+  );
+  assert.equal(datos.correo_enviado, false);
+  assert.doesNotMatch(datos.mensaje, /500|Brevo/);
+  assert.match(datos.mensaje, /el administrador la verá en el panel/);
+  assert.equal(env.DB.tablas.incidencias.length, 1);
+  assert.match(env.DB.tablas.incidencias[0].email_error, /^http_500/);
+});
+
+test("admin: lista y resuelve incidencias, correo de incidencias y salud", async () => {
+  const env = crearEnv();
+  env.BREVO_API_KEY = "clave-de-prueba";
+  env.EMAIL_FROM = "pedidos@example.com";
+  env.EMAIL_TO = "pedidos-destino@example.com";
+  const cookie = await loginAlmacen(env, "1234");
+  const cookieAdmin = await cookieSesion("admin@example.com");
+  const pedido = await conFetchSimulado(
+    async () => new Response("{}", { status: 201 }),
+    () => crearPedido(env, cookie),
+  );
+
+  // Sin correo de incidencias configurado, el aviso va al de pedidos.
+  let destino;
+  await conFetchSimulado(
+    async (url, opciones) => {
+      destino = JSON.parse(opciones.body).to[0].email;
+      return new Response("{}", { status: 201 });
+    },
+    () =>
+      abrirIncidencia(env, cookie, pedido.codigo_pedido, {
+        tipo: "cancelar",
+        ...CONTACTO,
+      }),
+  );
+  assert.equal(destino, "pedidos-destino@example.com");
+
+  // GET correo-incidencias: vacío pero efectivo el de pedidos.
+  let datos = await (
+    await handleRequest(
+      peticion("/api/admin/correo-incidencias", { cookie: cookieAdmin }),
+      env,
+    )
+  ).json();
+  assert.deepEqual(datos, {
+    email_incidencias: "",
+    email_efectivo: "pedidos-destino@example.com",
+    origen: "pedidos",
+  });
+
+  // Correo no válido: 400. Válido: manda sobre el de pedidos.
+  const invalido = await handleRequest(
+    peticion("/api/admin/correo-incidencias", {
+      method: "POST",
+      cookie: cookieAdmin,
+      body: { email_incidencias: "esto-no-es-un-correo" },
+    }),
+    env,
+  );
+  assert.equal(invalido.status, 400);
+  datos = await (
+    await handleRequest(
+      peticion("/api/admin/correo-incidencias", {
+        method: "POST",
+        cookie: cookieAdmin,
+        body: { email_incidencias: "Incidencias@Example.com" },
+      }),
+      env,
+    )
+  ).json();
+  assert.deepEqual(datos, {
+    ok: true,
+    email_incidencias: "incidencias@example.com",
+    email_efectivo: "incidencias@example.com",
+    origen: "panel",
+  });
+  await conFetchSimulado(
+    async (url, opciones) => {
+      destino = JSON.parse(opciones.body).to[0].email;
+      return new Response("{}", { status: 201 });
+    },
+    () =>
+      abrirIncidencia(env, cookie, pedido.codigo_pedido, {
+        tipo: "retraso",
+        ...CONTACTO,
+      }),
+  );
+  assert.equal(destino, "incidencias@example.com");
+
+  // Vaciarlo vuelve al destinatario de pedidos.
+  datos = await (
+    await handleRequest(
+      peticion("/api/admin/correo-incidencias", {
+        method: "POST",
+        cookie: cookieAdmin,
+        body: { email_incidencias: "" },
+      }),
+      env,
+    )
+  ).json();
+  assert.equal(datos.email_efectivo, "pedidos-destino@example.com");
+  assert.equal(datos.origen, "pedidos");
+
+  // Lista admin con contacto y salud con incidencias abiertas.
+  assert.equal(
+    (await handleRequest(peticion("/api/admin/incidencias"), env)).status,
+    401,
+  );
+  datos = await (
+    await handleRequest(
+      peticion("/api/admin/incidencias", { cookie: cookieAdmin }),
+      env,
+    )
+  ).json();
+  assert.equal(datos.incidencias.length, 2);
+  assert.equal(datos.incidencias[0].tipo_etiqueta, "Retraso en el pedido");
+  assert.equal(datos.incidencias[0].contacto_email, "persona@example.com");
+  assert.equal(datos.incidencias[0].contacto_telefono, "+34612345678");
+  assert.ok(datos.incidencias[0].email_enviado_at);
+
+  const salud = await (
+    await handleRequest(peticion("/api/admin/salud", { cookie: cookieAdmin }), env)
+  ).json();
+  assert.equal(salud.resumen.incidencias_abiertas, 2);
+  assert.equal(salud.incidencias_abiertas.length, 2);
+  assert.equal(salud.pedidos.incidencias_abiertas.length, 1);
+  assert.equal(
+    salud.pedidos.incidencias_abiertas[0].codigo_pedido,
+    pedido.codigo_pedido,
+  );
+
+  // Resolver una: sale de abiertas; resolver de nuevo es idempotente.
+  const id = datos.incidencias[0].id;
+  const resuelta = await (
+    await handleRequest(
+      peticion(`/api/admin/incidencias/${id}/resolver`, {
+        method: "POST",
+        cookie: cookieAdmin,
+        body: {},
+      }),
+      env,
+    )
+  ).json();
+  assert.equal(resuelta.incidencia.estado, "resuelta");
+  assert.ok(resuelta.incidencia.resuelta_at);
+  const otraVez = await handleRequest(
+    peticion(`/api/admin/incidencias/${id}/resolver`, {
+      method: "POST",
+      cookie: cookieAdmin,
+      body: {},
+    }),
+    env,
+  );
+  assert.equal(otraVez.status, 200);
+  const noExiste = await handleRequest(
+    peticion("/api/admin/incidencias/9999/resolver", {
+      method: "POST",
+      cookie: cookieAdmin,
+      body: {},
+    }),
+    env,
+  );
+  assert.equal(noExiste.status, 404);
+  const salud2 = await (
+    await handleRequest(peticion("/api/admin/salud", { cookie: cookieAdmin }), env)
+  ).json();
+  assert.equal(salud2.resumen.incidencias_abiertas, 1);
 });
