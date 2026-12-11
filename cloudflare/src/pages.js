@@ -160,6 +160,45 @@ const CSS = `
   .salud-card.con-incidencias { border-color: #f0a3a8; background: #fdf3f3; }
   .salud-card.con-incidencias .salud-numero { color: var(--mahou-rojo-oscuro); }
   .salud-ok { color: #14532d; font-weight: 600; }
+  .modal-fondo { position: fixed; inset: 0; z-index: 50;
+                 background: rgba(25, 25, 25, .55); display: flex;
+                 align-items: flex-end; justify-content: center;
+                 padding: 12px; }
+  .modal { background: #fff; border-radius: 16px; width: 100%;
+           max-width: 640px; max-height: calc(100vh - 24px);
+           max-height: calc(100dvh - 24px); overflow-y: auto;
+           padding: 20px; box-shadow: 0 12px 40px rgba(25, 25, 25, .3);
+           border-top: 4px solid var(--mahou-rojo); }
+  @media (min-width: 640px) { .modal-fondo { align-items: center; } }
+  .modal h2 { margin-bottom: 4px; }
+  .modal .modal-subtitulo { color: var(--gris); margin: 0 0 8px; }
+  .modal-acciones { display: flex; flex-wrap: wrap; gap: 10px;
+                    justify-content: space-between; margin-top: 16px; }
+  .modal-acciones button { margin-top: 0; flex: 1 1 200px; }
+  .carrito-linea { display: flex; flex-wrap: wrap; align-items: center;
+                   justify-content: space-between; gap: 8px 12px;
+                   border-bottom: 1px solid var(--borde); padding: 10px 0; }
+  .carrito-referencia { font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+                        font-weight: 700; flex: 1 1 140px; min-width: 0;
+                        overflow-wrap: anywhere; }
+  .carrito-controles { display: flex; align-items: center; gap: 6px; flex: none; }
+  .carrito-controles button { margin-top: 0; padding: 8px 14px; }
+  .carrito-controles input { width: 88px; text-align: center; }
+  .carrito-eliminar { color: var(--mahou-rojo-oscuro); }
+  .carrito-total { display: flex; justify-content: space-between; gap: 12px;
+                   font-weight: 700; padding: 12px 0 2px; }
+  .carrito-vacio { color: var(--gris); padding: 12px 0; }
+  .opciones-incidencia label { display: flex; align-items: center; gap: 10px;
+                               font-weight: 500; border: 1px solid var(--borde);
+                               border-radius: 10px; padding: 12px; margin: 8px 0;
+                               cursor: pointer; }
+  .opciones-incidencia input { width: auto; flex: none; }
+  .contador-texto { color: var(--gris); font-size: .9rem; text-align: right;
+                    margin-top: 4px; }
+  .etiqueta-incidencia { display: inline-block; background: #fde3e4;
+                         border: 1px solid #f0a3a8; border-radius: 999px;
+                         padding: 2px 10px; font-size: .88rem; font-weight: 600;
+                         color: #8f1d1d; white-space: nowrap; }
 `;
 
 function layout(title, bodyHtml, script, subtitulo = "") {
@@ -308,6 +347,67 @@ export function publicPage(appName) {
   </div>
 </div>
 
+<div id="modal-revision" class="modal-fondo oculto">
+  <div class="modal" role="dialog" aria-modal="true"
+       aria-labelledby="revision-titulo">
+    <h2 id="revision-titulo" tabindex="-1">Comprueba tu pedido</h2>
+    <p class="modal-subtitulo">Tu carrito para el
+      <strong id="revision-almacen"></strong>. Revisa las referencias y
+      cantidades antes de confirmar: puedes cambiarlas o eliminar
+      líneas aquí mismo.</p>
+    <div id="mensaje-revision"></div>
+    <div id="revision-lineas"></div>
+    <div id="revision-total" class="carrito-total"></div>
+    <div class="modal-acciones">
+      <button id="revision-volver" type="button" class="secundario">
+        Volver y modificar</button>
+      <button id="revision-confirmar" type="button">
+        Confirmar y enviar pedido</button>
+    </div>
+  </div>
+</div>
+
+<div id="modal-incidencia" class="modal-fondo oculto">
+  <div class="modal" role="dialog" aria-modal="true"
+       aria-labelledby="incidencia-titulo">
+    <h2 id="incidencia-titulo" tabindex="-1">Abrir incidencia</h2>
+    <p class="modal-subtitulo">Pedido
+      <strong id="incidencia-pedido" class="codigo-pedido"></strong>.
+      Elige el motivo y envía la incidencia.</p>
+    <div id="mensaje-incidencia"></div>
+    <form id="form-incidencia">
+      <div class="opciones-incidencia" role="radiogroup"
+           aria-label="Tipo de incidencia">
+        <label><input type="radio" name="tipo-incidencia" value="retraso">
+          Retraso en el pedido</label>
+        <label><input type="radio" name="tipo-incidencia" value="sistema">
+          Incidencia con el sistema</label>
+        <label><input type="radio" name="tipo-incidencia" value="cancelar">
+          Cancelar pedido</label>
+        <label><input type="radio" name="tipo-incidencia" value="otras">
+          Otras consultas</label>
+      </div>
+      <div id="incidencia-texto-bloque" class="oculto">
+        <label for="incidencia-texto">Tu consulta</label>
+        <textarea id="incidencia-texto" maxlength="50" rows="2"
+          placeholder="Máximo 50 caracteres"></textarea>
+        <div id="incidencia-contador" class="contador-texto">0 / 50</div>
+      </div>
+      <label for="incidencia-email">Correo de contacto</label>
+      <input id="incidencia-email" type="email" autocomplete="email"
+             placeholder="tu.correo@ejemplo.es" required>
+      <label for="incidencia-telefono">Teléfono de contacto</label>
+      <input id="incidencia-telefono" type="tel" autocomplete="tel"
+             inputmode="tel" placeholder="612 345 678" required>
+      <div class="modal-acciones">
+        <button id="incidencia-cancelar" type="button" class="secundario">
+          Cancelar</button>
+        <button id="incidencia-enviar" type="submit">Enviar incidencia</button>
+      </div>
+    </form>
+  </div>
+</div>
+
 <section id="exito" class="oculto">
   <div class="exito"><strong>Pedido registrado.</strong>
     <span id="exito-almacen"></span><br>
@@ -369,13 +469,21 @@ function pintarMisPedidos(pedidos) {
     var errorCorreo = p.estado_visible === "incidencia_correo" && p.email_error
       ? '<div class="pedido-estado-desc">' + esc(p.email_error) + "</div>"
       : "";
+    var etiquetaIncidencia = p.incidencia_abierta
+      ? ' <span class="etiqueta-incidencia">Incidencia abierta' +
+        (p.incidencias_abiertas > 1 ? " (" + esc(p.incidencias_abiertas) + ")" : "") +
+        "</span>"
+      : "";
     var boton = p.codigo_pedido
-      ? '<button type="button" class="secundario pequeno" data-detalle-pedido="' +
-        esc(p.codigo_pedido) + '">Ver detalle</button>'
+      ? '<div class="acciones">' +
+        '<button type="button" class="secundario pequeno" data-detalle-pedido="' +
+        esc(p.codigo_pedido) + '">Ver detalle</button> ' +
+        '<button type="button" class="secundario pequeno" data-abrir-incidencia="' +
+        esc(p.codigo_pedido) + '">Abrir incidencia</button></div>'
       : "";
     return '<article class="pedido-card"><div class="cabecera"><div>' +
       '<span class="codigo-pedido">' + esc(p.referencia) + "</span> " +
-      etiquetaEstado(p) +
+      etiquetaEstado(p) + etiquetaIncidencia +
       '<div class="pedido-meta">' + esc(fechaBonita(p.fecha)) + " · " +
       esc(p.total_lineas) + (p.total_lineas === 1 ? " artículo" : " artículos") +
       " · " + esc(p.total_unidades) + " unidades</div></div>" +
@@ -405,6 +513,10 @@ document.getElementById("tab-mis-pedidos").addEventListener("click", async funct
   }
 });
 document.getElementById("lista-mis-pedidos").addEventListener("click", async function (ev) {
+  if (ev.target.dataset.abrirIncidencia) {
+    abrirModalIncidencia(ev.target.dataset.abrirIncidencia, ev.target);
+    return;
+  }
   var codigo = ev.target.dataset.detallePedido;
   if (!codigo) return;
   var destino = document.getElementById("detalle-" + codigo);
@@ -596,12 +708,134 @@ document.getElementById("salir-almacen").addEventListener("click", async functio
   volverAlLogin("");
 });
 
-document.getElementById("confirmar").addEventListener("click", async function () {
+// ----- Revisión tipo carrito antes de confirmar -----
+// Al pulsar «Confirmar pedido» no se envía nada: se abre el carrito
+// con solo referencia y cantidad por línea, editable (-/+ o input,
+// respetando múltiplo y máximo al enviar) y con botón eliminar.
+// «Volver y modificar» regresa conservando las cantidades; solo
+// «Confirmar y enviar pedido» manda el pedido de verdad.
+var ultimoFoco = null;
+
+function abrirModal(id, foco) {
+  ultimoFoco = foco || document.activeElement;
+  document.getElementById(id).className = "modal-fondo";
+  var titulo = document.querySelector("#" + id + " h2");
+  if (titulo) titulo.focus();
+}
+function cerrarModal(id) {
+  document.getElementById(id).className = "modal-fondo oculto";
+  if (ultimoFoco && ultimoFoco.focus) ultimoFoco.focus();
+}
+
+function pintarRevision() {
+  if (!catalogo.almacen) return;
+  var elegidos = seleccionadas();
+  document.getElementById("revision-almacen").textContent =
+    "almacén " + catalogo.almacen.codigo + " - " + catalogo.almacen.descripcion;
+  var contenedor = document.getElementById("revision-lineas");
+  if (!elegidos.length) {
+    contenedor.innerHTML =
+      '<p class="carrito-vacio">Tu carrito está vacío. ' +
+      "Vuelve atrás y elige al menos un artículo.</p>";
+  } else {
+    contenedor.innerHTML = elegidos.map(function (m) {
+      var cantidad = Number(cantidades[m.codigo]) || 0;
+      return '<div class="carrito-linea" data-linea-revision="' + esc(m.codigo) + '">' +
+        '<span class="carrito-referencia">' + esc(m.codigo) + "</span>" +
+        '<span class="carrito-controles">' +
+        '<button type="button" class="secundario" data-revision-restar="' + esc(m.codigo) +
+        '" aria-label="Quitar ' + esc(m.multiplo) + ' de ' + esc(m.codigo) + '">−</button>' +
+        '<input type="number" inputmode="numeric" min="0" max="' + esc(m.maximo) +
+        '" step="' + esc(m.multiplo) + '" value="' + cantidad +
+        '" data-revision-cantidad="' + esc(m.codigo) +
+        '" aria-label="Cantidad de ' + esc(m.codigo) + '">' +
+        '<button type="button" class="secundario" data-revision-sumar="' + esc(m.codigo) +
+        '" aria-label="Añadir ' + esc(m.multiplo) + ' de ' + esc(m.codigo) + '">+</button>' +
+        '<button type="button" class="secundario carrito-eliminar" data-revision-eliminar="' +
+        esc(m.codigo) + '" aria-label="Eliminar ' + esc(m.codigo) +
+        ' del pedido">Eliminar</button>' +
+        "</span></div>";
+    }).join("");
+  }
+  var unidades = elegidos.reduce(function (total, m) {
+    return total + (Number(cantidades[m.codigo]) || 0);
+  }, 0);
+  document.getElementById("revision-total").innerHTML =
+    "<span>Total</span><span>" + elegidos.length +
+    (elegidos.length === 1 ? " artículo" : " artículos") + " · " +
+    unidades + (unidades === 1 ? " unidad" : " unidades") + "</span>";
+  document.getElementById("revision-confirmar").disabled = elegidos.length === 0;
+}
+
+function mostrarRevision() {
+  var divRevision = document.getElementById("mensaje-revision");
+  divRevision.className = ""; divRevision.innerHTML = "";
+  pintarRevision();
+  abrirModal("modal-revision", document.getElementById("confirmar"));
+}
+
+document.getElementById("confirmar").addEventListener("click", function () {
   divMensaje.className = ""; divMensaje.innerHTML = "";
   var errores = validarSeleccion();
   if (errores.length) { mostrarErrores(divMensaje, errores); return; }
-  var boton = document.getElementById("confirmar");
-  boton.disabled = true;
+  mostrarRevision();
+});
+
+document.getElementById("revision-volver").addEventListener("click", function () {
+  // Las cantidades quedan como están en el carrito y en la lista.
+  pintarArticulos();
+  actualizarResumen();
+  cerrarModal("modal-revision");
+});
+
+document.getElementById("revision-lineas").addEventListener("click", function (ev) {
+  var sumar = ev.target.dataset.revisionSumar;
+  var restar = ev.target.dataset.revisionRestar;
+  var eliminar = ev.target.dataset.revisionEliminar;
+  if (sumar) {
+    var m1 = materialPorCodigo(sumar);
+    fijarCantidad(sumar, (Number(cantidades[sumar]) || 0) + m1.multiplo);
+    pintarRevision();
+  } else if (restar) {
+    var m2 = materialPorCodigo(restar);
+    fijarCantidad(restar, (Number(cantidades[restar]) || 0) - m2.multiplo);
+    pintarRevision();
+  } else if (eliminar) {
+    fijarCantidad(eliminar, 0);
+    pintarRevision();
+  }
+});
+
+document.getElementById("revision-lineas").addEventListener("input", function (ev) {
+  var codigo = ev.target.dataset.revisionCantidad;
+  if (!codigo) return;
+  // Mientras teclea no se corrige; se valida al confirmar y enviar.
+  cantidades[codigo] = Number(ev.target.value) || 0;
+  actualizarResumen();
+  var elegidos = seleccionadas();
+  var unidades = elegidos.reduce(function (total, m) {
+    return total + (Number(cantidades[m.codigo]) || 0);
+  }, 0);
+  document.getElementById("revision-total").innerHTML =
+    "<span>Total</span><span>" + elegidos.length +
+    (elegidos.length === 1 ? " artículo" : " artículos") + " · " +
+    unidades + (unidades === 1 ? " unidad" : " unidades") + "</span>";
+  document.getElementById("revision-confirmar").disabled = elegidos.length === 0;
+});
+
+document.getElementById("revision-confirmar").addEventListener("click", async function () {
+  var divRevision = document.getElementById("mensaje-revision");
+  divRevision.className = ""; divRevision.innerHTML = "";
+  if (!seleccionadas().length) {
+    mostrarErrores(divRevision, ["Tu carrito está vacío: elige al menos un artículo."]);
+    return;
+  }
+  var errores = validarSeleccion();
+  if (errores.length) { mostrarErrores(divRevision, errores); return; }
+  var botonEnviar = document.getElementById("revision-confirmar");
+  var botonVolver = document.getElementById("revision-volver");
+  botonEnviar.disabled = true;
+  botonVolver.disabled = true;
   try {
     var datos = await api("/api/orders", {
       method: "POST",
@@ -611,6 +845,7 @@ document.getElementById("confirmar").addEventListener("click", async function ()
         })
       })
     });
+    cerrarModal("modal-revision");
     document.getElementById("exito-almacen").textContent =
       "Almacén " + datos.almacen + " - " + datos.descripcion + ".";
     document.getElementById("exito-codigo").textContent = datos.codigo_pedido || "";
@@ -626,11 +861,124 @@ document.getElementById("confirmar").addEventListener("click", async function ()
     mostrar("exito");
   } catch (err) {
     if (err.status === 401) {
+      cerrarModal("modal-revision");
       volverAlLogin("Tu sesión ha caducado. Vuelve a entrar.");
       return;
     }
-    mostrarErrores(divMensaje, err.errores || ["No se ha podido registrar el pedido."]);
+    mostrarErrores(divRevision, err.errores || ["No se ha podido registrar el pedido."]);
+  } finally {
+    botonVolver.disabled = false;
+    pintarRevision();
+  }
+});
+
+// ----- Abrir incidencia desde «Mis pedidos» -----
+var incidenciaCodigoPedido = null;
+
+function tipoIncidenciaElegido() {
+  var elegido = document.querySelector(
+    'input[name="tipo-incidencia"]:checked'
+  );
+  return elegido ? elegido.value : "";
+}
+
+function actualizarFormularioIncidencia() {
+  var esOtras = tipoIncidenciaElegido() === "otras";
+  document.getElementById("incidencia-texto-bloque").className =
+    esOtras ? "" : "oculto";
+  var texto = document.getElementById("incidencia-texto");
+  texto.required = esOtras;
+  document.getElementById("incidencia-contador").textContent =
+    texto.value.length + " / 50";
+}
+
+function abrirModalIncidencia(codigo, foco) {
+  incidenciaCodigoPedido = codigo;
+  document.getElementById("incidencia-pedido").textContent = codigo;
+  var divIncidencia = document.getElementById("mensaje-incidencia");
+  divIncidencia.className = ""; divIncidencia.innerHTML = "";
+  document.getElementById("form-incidencia").reset();
+  actualizarFormularioIncidencia();
+  abrirModal("modal-incidencia", foco);
+}
+
+document.getElementById("form-incidencia").addEventListener("change", actualizarFormularioIncidencia);
+document.getElementById("incidencia-texto").addEventListener("input", actualizarFormularioIncidencia);
+
+document.getElementById("incidencia-cancelar").addEventListener("click", function () {
+  cerrarModal("modal-incidencia");
+});
+
+document.getElementById("form-incidencia").addEventListener("submit", async function (ev) {
+  ev.preventDefault();
+  var divIncidencia = document.getElementById("mensaje-incidencia");
+  divIncidencia.className = ""; divIncidencia.innerHTML = "";
+  var tipo = tipoIncidenciaElegido();
+  var texto = document.getElementById("incidencia-texto").value.trim();
+  if (!tipo) {
+    mostrarErrores(divIncidencia, ["Elige un tipo de incidencia."]);
+    return;
+  }
+  if (tipo === "otras" && !texto) {
+    mostrarErrores(divIncidencia, ["Escribe tu consulta (máximo 50 caracteres)."]);
+    return;
+  }
+  if (tipo === "otras" && texto.length > 50) {
+    mostrarErrores(divIncidencia, ["La consulta no puede superar los 50 caracteres."]);
+    return;
+  }
+  var contactoEmail = document.getElementById("incidencia-email").value.trim();
+  var contactoTelefono = document.getElementById("incidencia-telefono").value.trim();
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(contactoEmail)) {
+    mostrarErrores(divIncidencia, ["Escribe un correo de contacto válido."]);
+    return;
+  }
+  if (!/^(\\+34|0034)?[6789]\\d{8}$/.test(contactoTelefono.replace(/[\\s.-]/g, ""))) {
+    mostrarErrores(divIncidencia, [
+      "Escribe un teléfono de contacto válido (9 dígitos, con prefijo +34 si quieres)."
+    ]);
+    return;
+  }
+  var boton = document.getElementById("incidencia-enviar");
+  boton.disabled = true;
+  try {
+    var datos = await api(
+      "/api/almacen/pedidos/" + encodeURIComponent(incidenciaCodigoPedido) + "/incidencias",
+      {
+        method: "POST",
+        body: JSON.stringify({
+          tipo: tipo,
+          contacto_email: contactoEmail,
+          contacto_telefono: contactoTelefono,
+          ...(tipo === "otras" ? { texto: texto } : {})
+        })
+      }
+    );
+    cerrarModal("modal-incidencia");
+    divMensaje.className = "exito";
+    divMensaje.textContent = datos.mensaje;
+    await cargarMisPedidos();
+  } catch (err) {
+    if (err.status === 401) {
+      cerrarModal("modal-incidencia");
+      volverAlLogin("Tu sesión ha caducado. Vuelve a entrar.");
+      return;
+    }
+    mostrarErrores(divIncidencia, err.errores || ["No se ha podido registrar la incidencia."]);
+  } finally {
+    boton.disabled = false;
+  }
+});
+
+document.addEventListener("keydown", function (ev) {
+  if (ev.key !== "Escape") return;
+  if (document.getElementById("modal-revision").className.indexOf("oculto") === -1) {
+    pintarArticulos();
     actualizarResumen();
+    cerrarModal("modal-revision");
+  }
+  if (document.getElementById("modal-incidencia").className.indexOf("oculto") === -1) {
+    cerrarModal("modal-incidencia");
   }
 });
 
@@ -726,6 +1074,16 @@ export function adminPage(appName, { googleEnabled = false } = {}) {
   </section>
 
   <section>
+    <h2>Incidencias</h2>
+    <p>Incidencias que los almacenes abren desde «Mis pedidos»
+       (retraso, incidencia con el sistema, cancelar pedido u otras
+       consultas), con el correo y el teléfono de contacto de quien
+       las abre. Al abrirse se avisa por correo al destinatario de
+       incidencias; aquí se marcan resueltas cuando estén atendidas.</p>
+    <div class="tabla"><table id="tabla-incidencias"></table></div>
+  </section>
+
+  <section>
     <h2>Correo de pedidos</h2>
     <p>Dirección a la que se envía el correo con el Excel de cada pedido
        confirmado. La que guardes aquí manda sobre la variable
@@ -734,6 +1092,15 @@ export function adminPage(appName, { googleEnabled = false } = {}) {
       <label for="cd-email">Correo destinatario</label>
       <input id="cd-email" type="email" required>
       <button type="submit">Guardar destinatario</button>
+    </form>
+    <form id="form-correo-incidencias">
+      <label for="ci-email">Correo de incidencias</label>
+      <p>Dirección a la que se avisa cuando un almacén abre una
+         incidencia. Déjalo vacío para usar el correo destinatario de
+         los pedidos (<span id="ci-efectivo"></span>).</p>
+      <input id="ci-email" type="email"
+             placeholder="Vacío = correo de pedidos">
+      <button type="submit">Guardar correo de incidencias</button>
     </form>
   </section>
 
@@ -862,14 +1229,19 @@ async function cargarPanel() {
     api("/api/admin/almacenes"),
     api("/api/admin/disclaimer"),
     api("/api/admin/correo-destinatario"),
-    api("/api/admin/salud")
+    api("/api/admin/salud"),
+    api("/api/admin/incidencias"),
+    api("/api/admin/correo-incidencias")
   ]);
   pintarSalud(datos[5]);
   pintarPedidos(datos[0].pedidos);
+  pintarIncidencias(datos[6].incidencias);
   materiales = datos[1].materiales;
   almacenes = datos[2].almacenes;
   document.getElementById("d-texto").value = datos[3].disclaimer || "";
   document.getElementById("cd-email").value = datos[4].email_to || "";
+  document.getElementById("ci-email").value = datos[7].email_incidencias || "";
+  document.getElementById("ci-efectivo").textContent = datos[7].email_efectivo || "";
   pintarMateriales();
   pintarAlmacenes();
   pintarChecksMaterial([]);
@@ -898,6 +1270,7 @@ function pintarSalud(salud) {
     ["con_error_correo", "Con error de correo"],
     ["rebotados", "Rebotados"],
     ["incidencias_rpa", "Incidencias RPA"],
+    ["incidencias_abiertas", "Incidencias abiertas"],
     ["sin_confirmacion_48h", "Sin confirmación +48 h"]
   ];
   document.getElementById("resumen-salud").innerHTML =
@@ -986,6 +1359,34 @@ function pintarPedidos(pedidos) {
 function normalizarTexto(texto) {
   return String(texto || "").toLowerCase()
     .normalize("NFD").replace(/[\\u0300-\\u036f]/g, "");
+}
+
+function pintarIncidencias(incidencias) {
+  var html = "<tr><th>Fecha</th><th>Pedido</th><th>Almacén</th><th>Tipo</th>" +
+    "<th>Texto</th><th>Contacto</th><th>Estado</th><th>Aviso</th><th></th></tr>";
+  html += incidencias.map(function (i) {
+    var estado = i.estado === "abierta"
+      ? '<span class="estado estado-rojo">Abierta</span>'
+      : '<span class="estado estado-verde">Resuelta</span>' +
+        (i.resuelta_at ? "<br><small>" + esc(fechaBonita(i.resuelta_at)) + "</small>" : "");
+    var aviso = i.email_enviado_at
+      ? "Enviado<br><small>" + esc(fechaBonita(i.email_enviado_at)) + "</small>"
+      : '<span class="etiqueta-restringido" title="' + esc(i.email_error || "") +
+        '">correo sin enviar</span>';
+    var accion = i.estado === "abierta"
+      ? '<button type="button" class="secundario pequeno" data-resolver-incidencia="' +
+        esc(i.id) + '">Marcar resuelta</button>'
+      : "";
+    return "<tr><td>" + esc(fechaBonita(i.created_at)) + "</td><td>" +
+      '<span class="codigo-pedido">' + esc(i.codigo_pedido) + "</span></td><td>" +
+      esc(i.almacen) + "</td><td>" + esc(i.tipo_etiqueta || i.tipo) + "</td><td>" +
+      esc(i.texto || "—") + "</td><td>" +
+      esc(i.contacto_email || "—") + "<br>" + esc(i.contacto_telefono || "—") +
+      "</td><td>" + estado + "</td><td>" + aviso +
+      '</td><td class="acciones">' + accion + "</td></tr>";
+  }).join("");
+  document.getElementById("tabla-incidencias").innerHTML =
+    incidencias.length ? html : "<tr><td>Todavía no hay incidencias.</td></tr>";
 }
 
 function checksAlmacenes(soloVisibles) {
@@ -1200,6 +1601,23 @@ document.getElementById("form-correo-destinatario").addEventListener("submit", a
   } catch (err) { fallo(err); }
 });
 
+document.getElementById("form-correo-incidencias").addEventListener("submit", async function (ev) {
+  ev.preventDefault();
+  try {
+    var datos = await api("/api/admin/correo-incidencias", {
+      method: "POST",
+      body: JSON.stringify({
+        email_incidencias: document.getElementById("ci-email").value.trim()
+      })
+    });
+    document.getElementById("ci-efectivo").textContent = datos.email_efectivo || "";
+    aviso(datos.email_incidencias
+      ? "Las incidencias se avisarán a " + datos.email_incidencias + "."
+      : "Las incidencias se avisarán al correo de pedidos (" +
+        datos.email_efectivo + ").");
+  } catch (err) { fallo(err); }
+});
+
 document.getElementById("form-admin").addEventListener("submit", async function (ev) {
   ev.preventDefault();
   try {
@@ -1273,6 +1691,15 @@ document.getElementById("panel").addEventListener("click", async function (ev) {
         }
       );
       aviso(marcado.mensaje);
+      await cargarPanel();
+    } else if (t.dataset.resolverIncidencia) {
+      t.disabled = true;
+      var resuelta = await api(
+        "/api/admin/incidencias/" +
+          encodeURIComponent(t.dataset.resolverIncidencia) + "/resolver",
+        { method: "POST", body: "{}" }
+      );
+      aviso(resuelta.mensaje);
       await cargarPanel();
     } else if (t.dataset.editarMaterial) {
       var m = materiales.find(function (x) { return x.codigo === t.dataset.editarMaterial; });
