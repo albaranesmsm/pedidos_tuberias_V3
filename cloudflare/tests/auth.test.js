@@ -62,3 +62,24 @@ test("la sesión lleva la versión del admin para poder revocarla", async () => 
     0,
   );
 });
+
+test("la sesión de almacén es distinta de la de administrador y dura 12 horas", async () => {
+  const {
+    createWarehouseSessionValue,
+    verifyWarehouseSessionValue,
+    WAREHOUSE_SESSION_MAX_AGE,
+  } = await import("../src/auth.js");
+  const value = await createWarehouseSessionValue("1234", SECRET, AHORA);
+  assert.deepEqual(await verifyWarehouseSessionValue(value, SECRET, AHORA + 60), {
+    codigo: "1234",
+  });
+  assert.equal(
+    await verifyWarehouseSessionValue(value, SECRET, AHORA + WAREHOUSE_SESSION_MAX_AGE + 1),
+    null,
+  );
+  // Ni la sesión de almacén vale como admin ni al revés.
+  assert.equal(await verifySessionValue(value, SECRET, AHORA + 60), null);
+  const admin = await createSessionValue("jefe@example.com", SECRET, AHORA);
+  assert.equal(await verifyWarehouseSessionValue(admin, SECRET, AHORA + 60), null);
+  assert.equal(await verifyWarehouseSessionValue(value, "otro-secreto", AHORA), null);
+});
