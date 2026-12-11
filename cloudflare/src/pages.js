@@ -206,7 +206,7 @@ document.getElementById("confirmar").addEventListener("click", async function ()
 
 // ---------------- Página de administración ----------------
 
-export function adminPage(appName) {
+export function adminPage(appName, { googleEnabled = false } = {}) {
   const body = `
 <div class="cabecera">
   <h1>Panel de Administración</h1>
@@ -218,12 +218,21 @@ export function adminPage(appName) {
 <div id="mensaje"></div>
 
 <section id="entrar" class="oculto">
-  <p>Entra con tu cuenta de Google. Solo pueden acceder los administradores autorizados.</p>
-  <a class="boton" href="/auth/login">Entrar con Google</a>
+  <p>Entra con tu correo y contraseña de administrador.</p>
+  <form id="form-login">
+    <label for="login-email">Correo electrónico</label>
+    <input id="login-email" type="email" autocomplete="username" required>
+    <label for="login-password">Contraseña</label>
+    <input id="login-password" type="password" autocomplete="current-password" required>
+    <button type="submit">Entrar</button>
+  </form>
+  ${googleEnabled ? '<p><a class="boton secundario" href="/auth/login">Entrar con Google</a></p>' : ""}
+  <p>¿Primera vez o has olvidado la contraseña? Pide a un superadministrador
+     un enlace de activación.</p>
 </section>
 
 <section id="sinacceso" class="oculto">
-  <p>Tu cuenta de Google no tiene acceso de administrador. Pide a un superadministrador que añada tu correo.</p>
+  <p>Tu cuenta no tiene acceso de administrador. Pide a un superadministrador que añada tu correo.</p>
 </section>
 
 <div id="panel" class="oculto">
@@ -280,7 +289,7 @@ export function adminPage(appName) {
     <h2>Administradores</h2>
     <form id="form-admin">
       <div class="fila">
-        <div><label for="ad-email">Correo de Google</label><input id="ad-email" type="email" required></div>
+        <div><label for="ad-email">Correo electrónico</label><input id="ad-email" type="email" required></div>
         <div><label for="ad-role">Rol</label>
           <select id="ad-role">
             <option value="admin">Administrador</option>
@@ -290,6 +299,16 @@ export function adminPage(appName) {
       </div>
       <button type="submit">Añadir administrador</button>
     </form>
+    <div id="invitacion" class="info oculto">
+      <p><strong>Enlace de activación para <span id="invitacion-email"></span></strong></p>
+      <p>Pásaselo a esa persona (por ejemplo, por WhatsApp o correo) para que
+         cree su contraseña. Caduca en 7 días, solo sirve una vez y
+         <strong>solo se muestra ahora</strong>: si se pierde, genera otro
+         con el botón de la tabla.</p>
+      <label for="invitacion-url">Enlace</label>
+      <input id="invitacion-url" readonly>
+      <button type="button" id="invitacion-copiar" class="secundario">Copiar enlace</button>
+    </div>
     <div class="tabla"><table id="tabla-admins"></table></div>
   </section>
 </div>
@@ -383,15 +402,26 @@ function pintarAlmacenes() {
 }
 
 function pintarAdmins(admins) {
-  var html = "<tr><th>Correo</th><th>Rol</th><th>Desde</th><th></th></tr>";
+  var html = "<tr><th>Correo</th><th>Rol</th><th>Contraseña</th><th>Desde</th><th></th></tr>";
   html += admins.map(function (a) {
     var propio = yo && a.email === yo.email;
     return "<tr><td>" + esc(a.email) + "</td><td>" + esc(a.role) + "</td><td>" +
+      (a.has_password ? "Activada" : "Pendiente de activar") + "</td><td>" +
       esc(String(a.created_at).replace("T", " ").slice(0, 16)) + '</td><td class="acciones">' +
+      '<button type="button" class="secundario pequeno" data-invite-admin="' + esc(a.email) +
+      '" data-tiene-password="' + (a.has_password ? "1" : "") + '">' +
+      (a.has_password ? "Restablecer contraseña" : "Enlace de activación") + "</button> " +
       '<button type="button" class="peligro pequeno" data-borrar-admin="' + esc(a.email) + '"' +
       (propio ? " disabled" : "") + ">Eliminar</button></td></tr>";
   }).join("");
   document.getElementById("tabla-admins").innerHTML = html;
+}
+
+function mostrarInvitacion(email, url) {
+  document.getElementById("invitacion-email").textContent = email;
+  document.getElementById("invitacion-url").value = url;
+  document.getElementById("invitacion").className = "info";
+  document.getElementById("invitacion").scrollIntoView({ behavior: "smooth" });
 }
 
 function limpiarMaterial() {
@@ -464,7 +494,7 @@ document.getElementById("form-disclaimer").addEventListener("submit", async func
 document.getElementById("form-admin").addEventListener("submit", async function (ev) {
   ev.preventDefault();
   try {
-    await api("/api/admin/admins", {
+    var datos = await api("/api/admin/admins", {
       method: "POST",
       body: JSON.stringify({
         email: document.getElementById("ad-email").value,
@@ -474,6 +504,33 @@ document.getElementById("form-admin").addEventListener("submit", async function 
     aviso("Administrador guardado.");
     document.getElementById("form-admin").reset();
     await cargarPanel();
+    if (datos.invite_url) mostrarInvitacion(datos.email, datos.invite_url);
+  } catch (err) { fallo(err); }
+});
+
+document.getElementById("invitacion-copiar").addEventListener("click", async function () {
+  var input = document.getElementById("invitacion-url");
+  input.select();
+  try {
+    await navigator.clipboard.writeText(input.value);
+    aviso("Enlace copiado.");
+  } catch (e) {
+    document.execCommand("copy");
+    aviso("Enlace copiado.");
+  }
+});
+
+document.getElementById("form-login").addEventListener("submit", async function (ev) {
+  ev.preventDefault();
+  try {
+    await api("/auth/password-login", {
+      method: "POST",
+      body: JSON.stringify({
+        email: document.getElementById("login-email").value,
+        password: document.getElementById("login-password").value
+      })
+    });
+    window.location.href = "/admin";
   } catch (err) { fallo(err); }
 });
 
@@ -509,6 +566,26 @@ document.getElementById("panel").addEventListener("click", async function (ev) {
       await api("/api/admin/almacenes/" + encodeURIComponent(t.dataset.borrarAlmacen), { method: "DELETE" });
       aviso("Almacén eliminado.");
       await cargarPanel();
+    } else if (t.dataset.inviteAdmin) {
+      var emailInv = t.dataset.inviteAdmin;
+      var propioInv = yo && emailInv === yo.email;
+      var textoConfirm = t.dataset.tienePassword
+        ? "¿Restablecer la contraseña de " + emailInv + "? Su contraseña actual " +
+          "y sus sesiones abiertas dejarán de funcionar."
+        : "¿Generar un enlace de activación nuevo para " + emailInv +
+          "? El enlace anterior dejará de funcionar.";
+      if (propioInv) {
+        textoConfirm += " Es tu propia cuenta: copia el enlace que se mostrará " +
+          "y ábrelo para crear tu contraseña nueva, porque tu sesión actual se cerrará.";
+      }
+      if (!confirm(textoConfirm)) return;
+      var inv = await api("/api/admin/admins/" + encodeURIComponent(emailInv) + "/invite", {
+        method: "POST",
+        body: "{}"
+      });
+      aviso("Enlace generado para " + emailInv + ".");
+      if (!propioInv) await cargarPanel();
+      mostrarInvitacion(inv.email, inv.invite_url);
     } else if (t.dataset.borrarAdmin) {
       if (!confirm("¿Quitar el acceso a " + t.dataset.borrarAdmin + "?")) return;
       await api("/api/admin/admins/" + encodeURIComponent(t.dataset.borrarAdmin), { method: "DELETE" });
@@ -525,7 +602,7 @@ document.getElementById("salir").addEventListener("click", async function () {
 
 (async function iniciar() {
   if (new URLSearchParams(window.location.search).get("error") === "login") {
-    mostrarErrores(divMensaje, ["No se ha podido completar el acceso con Google. Inténtalo de nuevo."]);
+    mostrarErrores(divMensaje, ["No se ha podido completar el acceso. Inténtalo de nuevo."]);
   }
   try {
     yo = await api("/api/admin/me");
@@ -549,4 +626,58 @@ document.getElementById("salir").addEventListener("click", async function () {
 `;
 
   return layout(`Panel de Administración - ${appName}`, body, script);
+}
+
+// ---------------- Página de activación de contraseña ----------------
+
+export function setupPage(appName, { valid = false, email = "" } = {}) {
+  const body = valid
+    ? `
+<h1>Crear tu contraseña</h1>
+<section>
+  <div id="mensaje"></div>
+  <p>Estás activando el acceso de administrador para
+     <strong>${escapeHtml(email)}</strong>. Elige una contraseña de al
+     menos 10 caracteres.</p>
+  <form id="form-setup">
+    <label for="setup-password">Contraseña nueva</label>
+    <input id="setup-password" type="password" autocomplete="new-password"
+           minlength="10" required>
+    <label for="setup-password2">Repite la contraseña</label>
+    <input id="setup-password2" type="password" autocomplete="new-password"
+           minlength="10" required>
+    <button type="submit">Guardar contraseña y entrar</button>
+  </form>
+</section>`
+    : `
+<h1>Enlace no válido</h1>
+<section>
+  <p>Este enlace de activación no es válido o ha caducado. Pide a un
+     superadministrador que te genere uno nuevo.</p>
+  <p><a href="/admin">Ir al acceso de administradores</a></p>
+</section>`;
+
+  const script = valid
+    ? `
+var divMensaje = document.getElementById("mensaje");
+document.getElementById("form-setup").addEventListener("submit", async function (ev) {
+  ev.preventDefault();
+  try {
+    await api("/auth/setup", {
+      method: "POST",
+      body: JSON.stringify({
+        token: new URLSearchParams(window.location.search).get("token") || "",
+        password: document.getElementById("setup-password").value,
+        password_confirm: document.getElementById("setup-password2").value
+      })
+    });
+    window.location.href = "/admin";
+  } catch (err) {
+    mostrarErrores(divMensaje, err.errores || ["No se ha podido guardar la contraseña."]);
+  }
+});
+`
+    : "";
+
+  return layout(`Crear tu contraseña - ${appName}`, body, script);
 }

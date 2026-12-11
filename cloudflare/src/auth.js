@@ -1,4 +1,9 @@
-// Login de administradores con Google (OIDC, authorization code flow).
+// Sesión de administradores y login opcional con Google (OIDC).
+//
+// El método principal es correo y contraseña (ver passwords.js y las rutas
+// /auth/password-login y /auth/setup en index.js), que no necesita ningún
+// secret de Google. El flujo de Google se queda en el código pero solo se
+// activa con AUTH_GOOGLE_ENABLED=true y sus secrets configurados:
 //
 // - GET  /auth/login    redirige a Google con un state firmado en cookie.
 // - GET  /auth/callback intercambia el código, verifica el id_token con el
@@ -7,12 +12,15 @@
 // - POST /auth/logout   borra la cookie de sesión.
 //
 // La sesión es una cookie HttpOnly/Secure/SameSite=Lax firmada con
-// HMAC-SHA256 usando SESSION_SECRET. El payload solo lleva email y caducidad
-// (7 días); el permiso de administrador se comprueba en cada petición contra
-// la tabla admins, así que quitar a un admin revoca su acceso al instante.
+// HMAC-SHA256 usando SESSION_SECRET. El payload lleva email, caducidad
+// (7 días) y la versión de sesión del admin; el permiso se comprueba en
+// cada petición contra la tabla admins, así que quitar a un admin o
+// restablecer su contraseña (sube session_version) revoca su acceso
+// al instante.
 //
 // Secrets necesarios (variables de entorno, nunca en el código):
-// GOOGLE_CLIENT_ID, GOOGLE_CLIENT_SECRET, SESSION_SECRET, INITIAL_ADMIN_EMAIL.
+// SESSION_SECRET siempre; GOOGLE_CLIENT_ID, GOOGLE_CLIENT_SECRET e
+// INITIAL_ADMIN_EMAIL solo si se activa el login con Google.
 
 import { normalizeEmail } from "./logic.js";
 
@@ -85,18 +93,33 @@ export async function verifyPayload(value, secret, nowSeconds = Math.floor(Date.
 // ---------- Sesión ----------
 
 /** Crea el valor firmado de la cookie de sesión para un email. */
-export async function createSessionValue(email, secret, nowSeconds = Math.floor(Date.now() / 1000)) {
+export async function createSessionValue(
+  email,
+  secret,
+  nowSeconds = Math.floor(Date.now() / 1000),
+  sessionVersion = 0,
+) {
   return signPayload(
-    { email: normalizeEmail(email), exp: nowSeconds + SESSION_MAX_AGE },
+    {
+      email: normalizeEmail(email),
+      exp: nowSeconds + SESSION_MAX_AGE,
+      sv: Number(sessionVersion) || 0,
+    },
     secret,
   );
 }
 
-/** Devuelve el email de la sesión si el valor es válido y no ha caducado. */
-export async function verifySessionValue(value, secret, nowSeconds = Math.floor(Date.now() / 1000)) {
+/** Devuelve { email, sessionVersion } si la sesión es válida y no caducó. */
+export async function verifySessionPayload(value, secret, nowSeconds = Math.floor(Date.now() / 1000)) {
   const payload = await verifyPayload(value, secret, nowSeconds);
   if (!payload || typeof payload.email !== "string" || !payload.email) return null;
-  return payload.email;
+  return { email: payload.email, sessionVersion: Number(payload.sv) || 0 };
+}
+
+/** Devuelve el email de la sesión si el valor es válido y no ha caducado. */
+export async function verifySessionValue(value, secret, nowSeconds = Math.floor(Date.now() / 1000)) {
+  const session = await verifySessionPayload(value, secret, nowSeconds);
+  return session ? session.email : null;
 }
 
 export function parseCookies(request) {
@@ -111,14 +134,39 @@ export function parseCookies(request) {
   return cookies;
 }
 
+/** Sesión actual { email, sessionVersion }, o null si no hay sesión válida. */
+export async function getSession(request, env) {
+  const cookies = parseCookies(request);
+  return verifySessionPayload(cookies[SESSION_COOKIE], env.SESSION_SECRET);
+}
+
 /** Email de la sesión actual, o null si no hay sesión válida. */
 export async function getSessionEmail(request, env) {
-  const cookies = parseCookies(request);
-  return verifySessionValue(cookies[SESSION_COOKIE], env.SESSION_SECRET);
+  const session = await getSession(request, env);
+  return session ? session.email : null;
 }
 
 function cookieHeader(name, value, maxAge, path = "/") {
   return `${name}=${value}; Path=${path}; Max-Age=${maxAge}; HttpOnly; Secure; SameSite=Lax`;
+}
+
+/**
+ * Cabecera Set-Cookie con una sesión nueva para el admin indicado.
+ * La usan el login con contraseña, la activación y el callback de Google.
+ */
+export async function sessionCookieHeader(email, env, sessionVersion = 0) {
+  const value = await createSessionValue(
+    email,
+    env.SESSION_SECRET,
+    Math.floor(Date.now() / 1000),
+    sessionVersion,
+  );
+  return cookieHeader(SESSION_COOKIE, value, SESSION_MAX_AGE);
+}
+
+/** ¿Está activado el login con Google? (botón y rutas /auth/login|callback) */
+export function googleAuthEnabled(env) {
+  return env.AUTH_GOOGLE_ENABLED === "true";
 }
 
 // ---------- Flujo OAuth con Google ----------
@@ -137,6 +185,12 @@ function configError() {
 
 /** GET /auth/login — redirige a Google con state firmado en cookie. */
 export async function handleLogin(request, env) {
+  if (!googleAuthEnabled(env)) {
+    return new Response("El acceso con Google no está activado.", {
+      status: 404,
+      headers: { "Content-Type": "text/plain; charset=utf-8" },
+    });
+  }
   if (!env.GOOGLE_CLIENT_ID || !env.SESSION_SECRET) return configError();
   const nonceBytes = crypto.getRandomValues(new Uint8Array(24));
   const nonce = base64UrlEncode(nonceBytes);
@@ -166,6 +220,12 @@ export async function handleLogin(request, env) {
  * Si el email es INITIAL_ADMIN_EMAIL, lo da de alta como superadmin.
  */
 export async function handleCallback(request, env) {
+  if (!googleAuthEnabled(env)) {
+    return new Response("El acceso con Google no está activado.", {
+      status: 404,
+      headers: { "Content-Type": "text/plain; charset=utf-8" },
+    });
+  }
   if (!env.GOOGLE_CLIENT_ID || !env.GOOGLE_CLIENT_SECRET || !env.SESSION_SECRET) {
     return configError();
   }
@@ -247,11 +307,21 @@ export async function handleCallback(request, env) {
       .run();
   }
 
-  const sessionValue = await createSessionValue(email, env.SESSION_SECRET);
+  // La sesión lleva la versión actual del admin (0 si aún no está en la
+  // tabla: verá el aviso de sin acceso y un superadmin podrá darlo de alta).
+  let sessionVersion = 0;
+  if (env.DB) {
+    const row = await env.DB.prepare(
+      "SELECT session_version FROM admins WHERE email = ?",
+    )
+      .bind(email)
+      .first();
+    if (row) sessionVersion = Number(row.session_version) || 0;
+  }
   const headers = new Headers({
     Location: new URL("/admin", request.url).toString(),
   });
-  headers.append("Set-Cookie", cookieHeader(SESSION_COOKIE, sessionValue, SESSION_MAX_AGE));
+  headers.append("Set-Cookie", await sessionCookieHeader(email, env, sessionVersion));
   headers.append("Set-Cookie", cookieHeader(STATE_COOKIE, "", 0, "/auth"));
   return new Response(null, { status: 302, headers });
 }

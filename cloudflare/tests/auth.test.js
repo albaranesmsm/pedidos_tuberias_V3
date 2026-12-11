@@ -7,6 +7,7 @@ import {
   verifyPayload,
   createSessionValue,
   verifySessionValue,
+  verifySessionPayload,
   SESSION_MAX_AGE,
 } from "../src/auth.js";
 
@@ -46,4 +47,18 @@ test("el state firmado se verifica y caduca", async () => {
   const payload = await verifyPayload(state, SECRET, AHORA + 10);
   assert.equal(payload.nonce, "abc123");
   assert.equal(await verifyPayload(state, SECRET, AHORA + 601), null);
+});
+
+test("la sesión lleva la versión del admin para poder revocarla", async () => {
+  const value = await createSessionValue("jefe@example.com", SECRET, AHORA, 3);
+  assert.deepEqual(await verifySessionPayload(value, SECRET, AHORA + 60), {
+    email: "jefe@example.com",
+    sessionVersion: 3,
+  });
+  // Sesiones antiguas sin versión cuentan como versión 0.
+  const antigua = await createSessionValue("jefe@example.com", SECRET, AHORA);
+  assert.equal(
+    (await verifySessionPayload(antigua, SECRET, AHORA + 60)).sessionVersion,
+    0,
+  );
 });

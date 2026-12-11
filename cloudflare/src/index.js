@@ -5,7 +5,7 @@
 //   GET  /api/catalog      almacenes, materiales no bloqueados y disclaimer
 //   POST /api/orders       registra un pedido (validación de core.py)
 //
-// Administradores (sesión de Google + fila en la tabla admins):
+// Administradores (sesión + fila en la tabla admins):
 //   GET    /admin
 //   GET    /api/admin/me
 //   GET    /api/admin/materiales        POST /api/admin/materiales
@@ -16,9 +16,13 @@
 //   GET    /api/admin/pedidos           (últimos 200)
 //   GET    /api/admin/orders.csv        GET  /api/admin/materials.csv
 //   GET    /api/admin/admins            POST /api/admin/admins   (solo superadmin)
+//   POST   /api/admin/admins/:email/invite  enlace de activación (solo superadmin)
 //   DELETE /api/admin/admins/:email     (solo superadmin)
 //
-// Acceso: ver auth.js (/auth/login, /auth/callback, /auth/logout).
+// Acceso principal: correo y contraseña (POST /auth/password-login) con
+// activación por enlace de un solo uso (GET/POST /auth/setup). Google
+// (auth.js: /auth/login, /auth/callback) solo si AUTH_GOOGLE_ENABLED=true.
+// POST /auth/logout cierra la sesión.
 // Errores siempre en JSON: { errores: [...] } con 400/401/403/404.
 
 import {
@@ -28,21 +32,38 @@ import {
   validateMaterial,
   validateCantidad,
 } from "./logic.js";
-import { getSessionEmail, handleLogin, handleCallback, handleLogout } from "./auth.js";
-import { publicPage, adminPage } from "./pages.js";
+import {
+  getSession,
+  handleLogin,
+  handleCallback,
+  handleLogout,
+  sessionCookieHeader,
+  googleAuthEnabled,
+} from "./auth.js";
+import {
+  hashPassword,
+  verifyPassword,
+  generateSetupToken,
+  sha256Hex,
+  MIN_PASSWORD_LENGTH,
+  MAX_FAILED_ATTEMPTS,
+  LOCKOUT_MS,
+} from "./passwords.js";
+import { publicPage, adminPage, setupPage } from "./pages.js";
 
 const SECURITY_HEADERS = {
   "X-Content-Type-Options": "nosniff",
   "Referrer-Policy": "same-origin",
 };
 
-function json(data, status = 200) {
+function json(data, status = 200, extraHeaders = {}) {
   return new Response(JSON.stringify(data), {
     status,
     headers: {
       ...SECURITY_HEADERS,
       "Content-Type": "application/json; charset=utf-8",
       "Cache-Control": "no-store",
+      ...extraHeaders,
     },
   });
 }
@@ -152,9 +173,12 @@ async function listPedidos(db, limit = 200) {
  * Devuelve { email, role } o una Response de error 401/403.
  */
 async function requireAdmin(request, env, { superadmin = false } = {}) {
-  const email = await getSessionEmail(request, env);
-  if (!email) return erroresJson(["No has iniciado sesión."], 401);
-  const row = await env.DB.prepare("SELECT role FROM admins WHERE email = ?")
+  const session = await getSession(request, env);
+  if (!session) return erroresJson(["No has iniciado sesión."], 401);
+  const { email } = session;
+  const row = await env.DB.prepare(
+    "SELECT role, session_version FROM admins WHERE email = ?",
+  )
     .bind(email)
     .first();
   if (!row) {
@@ -162,6 +186,10 @@ async function requireAdmin(request, env, { superadmin = false } = {}) {
       { errores: ["Tu cuenta no tiene acceso de administrador."], email },
       403,
     );
+  }
+  if ((Number(row.session_version) || 0) !== session.sessionVersion) {
+    // La contraseña se restableció después de abrir esta sesión.
+    return erroresJson(["Tu sesión ha caducado. Vuelve a entrar."], 401);
   }
   if (superadmin && row.role !== "superadmin") {
     return erroresJson(
@@ -384,6 +412,21 @@ async function countSuperadmins(db) {
   return row ? row.total : 0;
 }
 
+/**
+ * Genera un enlace de activación nuevo para un admin y guarda solo el hash
+ * del token. Invalida cualquier enlace anterior. Devuelve la URL completa.
+ */
+async function crearEnlaceActivacion(env, request, email) {
+  const { token, tokenHash, expires } = await generateSetupToken();
+  await env.DB.prepare(
+    "UPDATE admins SET setup_token_hash = ?, setup_expires = ?, " +
+      "failed_attempts = 0, locked_until = NULL WHERE email = ?",
+  )
+    .bind(tokenHash, expires, email)
+    .run();
+  return new URL(`/auth/setup?token=${encodeURIComponent(token)}`, request.url).toString();
+}
+
 async function handleSaveAdmin(request, env, yo) {
   const body = await readJsonBody(request);
   if (!body) return erroresJson(["Cuerpo JSON no válido."], 400);
@@ -421,7 +464,42 @@ async function handleSaveAdmin(request, env, yo) {
   )
     .bind(email, role, new Date().toISOString())
     .run();
-  return json({ ok: true, email, role });
+  const respuesta = { ok: true, email, role };
+  if (!existente) {
+    // Admin nuevo: enlace de activación de un solo uso (7 días) para que
+    // cree su contraseña. Solo se muestra esta vez; en la BD va el hash.
+    respuesta.invite_url = await crearEnlaceActivacion(env, request, email);
+  }
+  return json(respuesta);
+}
+
+/**
+ * POST /api/admin/admins/:email/invite (solo superadmin): regenera el
+ * enlace de activación. Es también el restablecimiento de contraseña:
+ * invalida el enlace anterior, la contraseña actual y las sesiones
+ * abiertas de ese admin (session_version + 1). Se permite sobre uno
+ * mismo: la respuesta trae el enlace antes de que la sesión caduque,
+ * así que hay que copiarlo y abrirlo para crear la contraseña nueva.
+ */
+async function handleInviteAdmin(request, env, emailRaw) {
+  const email = normalizeEmail(decodeURIComponent(emailRaw));
+  const existente = await env.DB.prepare("SELECT email FROM admins WHERE email = ?")
+    .bind(email)
+    .first();
+  if (!existente) return erroresJson(["Administrador inexistente."], 404);
+  const { token, tokenHash, expires } = await generateSetupToken();
+  await env.DB.prepare(
+    "UPDATE admins SET password_hash = NULL, setup_token_hash = ?, " +
+      "setup_expires = ?, failed_attempts = 0, locked_until = NULL, " +
+      "session_version = session_version + 1 WHERE email = ?",
+  )
+    .bind(tokenHash, expires, email)
+    .run();
+  const inviteUrl = new URL(
+    `/auth/setup?token=${encodeURIComponent(token)}`,
+    request.url,
+  ).toString();
+  return json({ ok: true, email, invite_url: inviteUrl });
 }
 
 async function handleDeleteAdmin(env, yo, emailRaw) {
@@ -440,6 +518,130 @@ async function handleDeleteAdmin(env, yo, emailRaw) {
   return json({ ok: true });
 }
 
+// ---------- Login con correo y contraseña ----------
+
+const ERROR_LOGIN = "Correo o contraseña incorrectos.";
+
+/** POST /auth/password-login { email, password } */
+async function handlePasswordLogin(request, env) {
+  if (!env.SESSION_SECRET) {
+    return erroresJson(["Falta configuración de acceso: revisa SESSION_SECRET."], 500);
+  }
+  const body = await readJsonBody(request);
+  if (!body) return erroresJson(["Cuerpo JSON no válido."], 400);
+  const email = normalizeEmail(body.email);
+  const password = String(body.password ?? "");
+
+  const admin = email
+    ? await env.DB.prepare("SELECT * FROM admins WHERE email = ?").bind(email).first()
+    : null;
+
+  const ahora = Date.now();
+  if (admin && admin.locked_until && Date.parse(admin.locked_until) > ahora) {
+    return erroresJson(
+      ["Demasiados intentos fallidos. Inténtalo de nuevo dentro de 15 minutos."],
+      429,
+    );
+  }
+
+  if (!admin || !admin.password_hash) {
+    // Mismo coste y mismo mensaje que una contraseña incorrecta, para no
+    // revelar si el correo existe o aún no ha activado su contraseña.
+    await hashPassword(password);
+    return erroresJson([ERROR_LOGIN], 401);
+  }
+
+  const correcta = await verifyPassword(password, admin.password_hash);
+  if (!correcta) {
+    // Si el bloqueo anterior ya expiró, el contador empieza de cero.
+    const base =
+      admin.locked_until && Date.parse(admin.locked_until) <= ahora
+        ? 0
+        : Number(admin.failed_attempts) || 0;
+    const intentos = base + 1;
+    const lockedUntil =
+      intentos >= MAX_FAILED_ATTEMPTS ? new Date(ahora + LOCKOUT_MS).toISOString() : null;
+    await env.DB.prepare(
+      "UPDATE admins SET failed_attempts = ?, locked_until = ? WHERE email = ?",
+    )
+      .bind(intentos, lockedUntil, email)
+      .run();
+    if (lockedUntil) {
+      return erroresJson(
+        ["Demasiados intentos fallidos. Inténtalo de nuevo dentro de 15 minutos."],
+        429,
+      );
+    }
+    return erroresJson([ERROR_LOGIN], 401);
+  }
+
+  await env.DB.prepare(
+    "UPDATE admins SET failed_attempts = 0, locked_until = NULL WHERE email = ?",
+  )
+    .bind(email)
+    .run();
+  return json(
+    { ok: true, email, role: admin.role },
+    200,
+    { "Set-Cookie": await sessionCookieHeader(email, env, admin.session_version) },
+  );
+}
+
+/** Busca el admin de un token de activación válido y no caducado. */
+async function adminPorToken(env, token) {
+  if (!token || typeof token !== "string") return null;
+  const tokenHash = await sha256Hex(token);
+  const admin = await env.DB.prepare(
+    "SELECT * FROM admins WHERE setup_token_hash = ?",
+  )
+    .bind(tokenHash)
+    .first();
+  if (!admin) return null;
+  if (!admin.setup_expires || Date.parse(admin.setup_expires) <= Date.now()) return null;
+  return admin;
+}
+
+/** POST /auth/setup { token, password, password_confirm? } */
+async function handleSetup(request, env) {
+  if (!env.SESSION_SECRET) {
+    return erroresJson(["Falta configuración de acceso: revisa SESSION_SECRET."], 500);
+  }
+  const body = await readJsonBody(request);
+  if (!body) return erroresJson(["Cuerpo JSON no válido."], 400);
+  const password = String(body.password ?? "");
+  const errores = [];
+  if (password.length < MIN_PASSWORD_LENGTH) {
+    errores.push(`La contraseña debe tener al menos ${MIN_PASSWORD_LENGTH} caracteres.`);
+  }
+  if (
+    body.password_confirm !== undefined &&
+    String(body.password_confirm) !== password
+  ) {
+    errores.push("Las contraseñas no coinciden.");
+  }
+  if (errores.length) return erroresJson(errores, 400);
+
+  const admin = await adminPorToken(env, body.token);
+  if (!admin) {
+    return erroresJson(
+      ["El enlace de activación no es válido o ha caducado. Pide uno nuevo a un superadministrador."],
+      400,
+    );
+  }
+
+  await env.DB.prepare(
+    "UPDATE admins SET password_hash = ?, setup_token_hash = NULL, " +
+      "setup_expires = NULL, failed_attempts = 0, locked_until = NULL WHERE email = ?",
+  )
+    .bind(await hashPassword(password), admin.email)
+    .run();
+  return json(
+    { ok: true, email: admin.email, role: admin.role },
+    200,
+    { "Set-Cookie": await sessionCookieHeader(admin.email, env, admin.session_version) },
+  );
+}
+
 // ---------- Router ----------
 
 export async function handleRequest(request, env) {
@@ -451,9 +653,27 @@ export async function handleRequest(request, env) {
   try {
     // Páginas
     if (method === "GET" && path === "/") return html(publicPage(appName));
-    if (method === "GET" && path === "/admin") return html(adminPage(appName));
+    if (method === "GET" && path === "/admin") {
+      return html(adminPage(appName, { googleEnabled: googleAuthEnabled(env) }));
+    }
+    if (method === "GET" && path === "/auth/setup") {
+      const admin = await adminPorToken(env, url.searchParams.get("token"));
+      return html(
+        setupPage(appName, { valid: Boolean(admin), email: admin ? admin.email : "" }),
+      );
+    }
 
-    // Acceso con Google
+    // Acceso con correo y contraseña
+    if (method === "POST" && path === "/auth/password-login") {
+      if (!checkCsrf(request)) return erroresJson(["Petición no válida."], 403);
+      return handlePasswordLogin(request, env);
+    }
+    if (method === "POST" && path === "/auth/setup") {
+      if (!checkCsrf(request)) return erroresJson(["Petición no válida."], 403);
+      return handleSetup(request, env);
+    }
+
+    // Acceso con Google (opcional, AUTH_GOOGLE_ENABLED=true)
     if (method === "GET" && path === "/auth/login") return handleLogin(request, env);
     if (method === "GET" && path === "/auth/callback") return handleCallback(request, env);
     if (method === "POST" && path === "/auth/logout") {
@@ -534,12 +754,26 @@ export async function handleRequest(request, env) {
       }
       if (method === "GET" && path === "/api/admin/admins") {
         const { results } = await env.DB.prepare(
-          "SELECT email, role, created_at FROM admins ORDER BY email",
+          "SELECT email, role, created_at, " +
+            "(password_hash IS NOT NULL) AS has_password FROM admins ORDER BY email",
         ).all();
-        return json({ admins: results });
+        return json({
+          admins: results.map((a) => ({ ...a, has_password: Boolean(a.has_password) })),
+        });
       }
       if (method === "POST" && path === "/api/admin/admins") {
         return handleSaveAdmin(request, env, yo);
+      }
+      if (
+        method === "POST" &&
+        path.startsWith("/api/admin/admins/") &&
+        path.endsWith("/invite")
+      ) {
+        const emailRaw = path.slice(
+          "/api/admin/admins/".length,
+          -"/invite".length,
+        );
+        return handleInviteAdmin(request, env, emailRaw);
       }
       if (method === "DELETE" && path.startsWith("/api/admin/admins/")) {
         return handleDeleteAdmin(env, yo, path.slice("/api/admin/admins/".length));
