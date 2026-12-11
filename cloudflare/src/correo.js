@@ -6,9 +6,12 @@
 //   EMAIL_FROM      correo remitente (debe estar verificado en Brevo).
 //   EMAIL_FROM_NAME nombre del remitente (por defecto
 //                   «Petición de Materiales»).
-//   EMAIL_TO        destinatario por defecto; un administrador puede
-//                   cambiarlo desde el panel (configuracion.email_to),
-//                   que tiene prioridad sobre esta variable.
+//   EMAIL_TO        destinatario por defecto de los pedidos; un
+//                   administrador puede cambiarlo desde el panel
+//                   (configuracion.email_to), que tiene prioridad
+//                   sobre esta variable. Las incidencias que abre el
+//                   almacén van a configuracion.email_incidencias si
+//                   está guardado, y si no, a ese mismo destinatario.
 //   EMAIL_REPLY_TO  buzón al que deben volver las respuestas (la del
 //                   RPA P174, robot1@mahou-sanmiguel.com); por
 //                   defecto, el propio EMAIL_FROM, para que la
@@ -78,17 +81,14 @@ export function componerCorreoPedido(pedido) {
 }
 
 /**
- * Intenta enviar el correo del pedido con el Excel adjunto.
- * pedido: { almacen, descripcion, lineas, destinatario? }.
- * Devuelve { enviado: true, destinatario, messageId? } o
+ * Envío genérico por Brevo (con o sin adjunto). Devuelve
+ * { enviado: true, destinatario, messageId? } o
  * { enviado: false, motivo, detalle? } sin lanzar nunca: un fallo de
- * correo no debe romper el registro del pedido.
+ * correo no debe romper el registro del pedido ni de la incidencia.
  */
-export async function enviarCorreoPedido(
+async function enviarCorreoBrevo(
   env,
-  pedido,
-  excelBytes,
-  nombreArchivo,
+  { destinatario, cc, asunto, cuerpo, adjunto, replyTo: replyToPedido },
   fetchFn = globalThis.fetch,
 ) {
   const apiKey = String(env?.BREVO_API_KEY ?? "").trim();
@@ -96,16 +96,14 @@ export async function enviarCorreoPedido(
   if (!apiKey || !remitente) {
     return { enviado: false, motivo: "sin_configurar" };
   }
-  const destinatario =
-    String(pedido.destinatario ?? "").trim() ||
-    String(env?.EMAIL_TO ?? "").trim() ||
-    EMAIL_TO_POR_DEFECTO;
-  const { asunto, cuerpo } = componerCorreoPedido(pedido);
   const nombreRemitente =
     String(env?.EMAIL_FROM_NAME ?? "").trim() || EMAIL_FROM_NAME_POR_DEFECTO;
   // La respuesta (la confirmación del RPA P174) debe volver al buzón
   // de pedidos, no perderse: replyTo explícito en el envío Brevo.
-  const replyTo = String(env?.EMAIL_REPLY_TO ?? "").trim() || remitente;
+  const replyTo =
+    String(replyToPedido ?? "").trim() ||
+    String(env?.EMAIL_REPLY_TO ?? "").trim() ||
+    remitente;
 
   let respuesta;
   try {
@@ -126,15 +124,10 @@ export async function enviarCorreoPedido(
           name: nombreRemitente,
         },
         to: [{ email: destinatario }],
+        ...(cc ? { cc: [{ email: cc }] } : {}),
         subject: asunto,
         textContent: cuerpo,
-        attachment: [
-          {
-            name: nombreArchivo,
-            content: bytesABase64(excelBytes),
-            type: TIPO_XLSX,
-          },
-        ],
+        ...(adjunto ? { attachment: [adjunto] } : {}),
       }),
     });
   } catch (err) {
@@ -167,4 +160,111 @@ export async function enviarCorreoPedido(
     // Brevo puede responder sin JSON; el envío ya está aceptado.
   }
   return { enviado: true, destinatario, messageId };
+}
+
+/**
+ * Intenta enviar el correo del pedido con el Excel adjunto.
+ * pedido: { almacen, descripcion, lineas, destinatario? }.
+ */
+export async function enviarCorreoPedido(
+  env,
+  pedido,
+  excelBytes,
+  nombreArchivo,
+  fetchFn = globalThis.fetch,
+) {
+  const destinatario =
+    String(pedido.destinatario ?? "").trim() ||
+    String(env?.EMAIL_TO ?? "").trim() ||
+    EMAIL_TO_POR_DEFECTO;
+  const { asunto, cuerpo } = componerCorreoPedido(pedido);
+  return enviarCorreoBrevo(
+    env,
+    {
+      destinatario,
+      asunto,
+      cuerpo,
+      adjunto: {
+        name: nombreArchivo,
+        content: bytesABase64(excelBytes),
+        type: TIPO_XLSX,
+      },
+    },
+    fetchFn,
+  );
+}
+
+/**
+ * Asunto y cuerpo del aviso de una incidencia abierta por el almacén
+ * sobre un pedido. Sin adjunto: van los datos del pedido, el tipo, el
+ * texto si lo hay y las líneas del pedido.
+ * incidencia: { tipo_etiqueta, texto, contacto_email,
+ *               contacto_telefono, created_at? }
+ * pedido: { codigo_pedido, almacen, descripcion, fecha, lineas }
+ */
+export function componerCorreoIncidencia(incidencia, pedido) {
+  const asunto =
+    `Incidencia ${incidencia.tipo_etiqueta} · Pedido ${pedido.codigo_pedido}` +
+    ` · Almacén ${pedido.almacen}`;
+  const lineas = (pedido.lineas ?? []).map(
+    (l) => `- ${l.codigo} · cantidad ${l.cantidad}`,
+  );
+  const cuerpo = [
+    `El almacén ${pedido.almacen}` +
+      (pedido.descripcion ? ` - ${pedido.descripcion}` : "") +
+      ` ha abierto una incidencia sobre el pedido ${pedido.codigo_pedido}.`,
+    "",
+    `Código de pedido: ${pedido.codigo_pedido}`,
+    `Almacén: ${pedido.almacen}` +
+      (pedido.descripcion ? ` - ${pedido.descripcion}` : ""),
+    `Tipo de incidencia: ${incidencia.tipo_etiqueta}`,
+    ...(incidencia.texto ? [`Consulta: ${incidencia.texto}`] : []),
+    ...(incidencia.contacto_email
+      ? [`Correo de contacto: ${incidencia.contacto_email}`]
+      : []),
+    ...(incidencia.contacto_telefono
+      ? [`Teléfono de contacto: ${incidencia.contacto_telefono}`]
+      : []),
+    ...(incidencia.created_at
+      ? [`Fecha de la incidencia: ${incidencia.created_at}`]
+      : []),
+    ...(pedido.fecha ? [`Fecha del pedido: ${pedido.fecha}`] : []),
+    "",
+    "Artículos del pedido (referencia y cantidad):",
+    ...lineas,
+    "",
+    "La incidencia queda registrada como abierta en el panel de " +
+      "administración hasta que un administrador la marque resuelta. " +
+      "Este aviso se envía también en copia al correo de contacto.",
+  ].join("\n");
+  return { asunto, cuerpo };
+}
+
+/**
+ * Intenta enviar el aviso de incidencia (sin adjunto) al
+ * destinatario indicado. Mismo contrato de retorno que el correo
+ * del pedido: nunca lanza.
+ */
+export async function enviarCorreoIncidencia(
+  env,
+  incidencia,
+  pedido,
+  destinatario,
+  fetchFn = globalThis.fetch,
+) {
+  const { asunto, cuerpo } = componerCorreoIncidencia(incidencia, pedido);
+  // El aviso va al destinatario principal configurable y en copia
+  // (CC) al correo de contacto de quien abrió la incidencia; además
+  // ese correo es el replyTo, para responderle directamente.
+  return enviarCorreoBrevo(
+    env,
+    {
+      destinatario,
+      cc: incidencia.contacto_email,
+      asunto,
+      cuerpo,
+      replyTo: incidencia.contacto_email,
+    },
+    fetchFn,
+  );
 }
