@@ -9,6 +9,10 @@
 //   EMAIL_TO        destinatario por defecto; un administrador puede
 //                   cambiarlo desde el panel (configuracion.email_to),
 //                   que tiene prioridad sobre esta variable.
+//   EMAIL_REPLY_TO  buzón al que deben volver las respuestas (la del
+//                   RPA P174, robot1@mahou-sanmiguel.com); por
+//                   defecto, el propio EMAIL_FROM, para que la
+//                   confirmación llegue al buzón de pedidos.
 //
 // Si falta la clave o el remitente no se intenta enviar nada y se
 // devuelve { enviado: false, motivo: "sin_configurar" }: el pedido
@@ -60,8 +64,7 @@ export function componerCorreoPedido(pedido) {
     "Artículos pedidos:",
     ...lineas,
     "",
-    "Se adjunta el Excel del pedido con el formato habitual" +
-      (codigo ? ` y el código de pedido ${codigo} en la última columna.` : "."),
+    "Se adjunta el Excel del pedido con el formato habitual.",
     ...(codigo
       ? [
           "",
@@ -98,6 +101,11 @@ export async function enviarCorreoPedido(
     String(env?.EMAIL_TO ?? "").trim() ||
     EMAIL_TO_POR_DEFECTO;
   const { asunto, cuerpo } = componerCorreoPedido(pedido);
+  const nombreRemitente =
+    String(env?.EMAIL_FROM_NAME ?? "").trim() || EMAIL_FROM_NAME_POR_DEFECTO;
+  // La respuesta (la confirmación del RPA P174) debe volver al buzón
+  // de pedidos, no perderse: replyTo explícito en el envío Brevo.
+  const replyTo = String(env?.EMAIL_REPLY_TO ?? "").trim() || remitente;
 
   let respuesta;
   try {
@@ -111,9 +119,11 @@ export async function enviarCorreoPedido(
       body: JSON.stringify({
         sender: {
           email: remitente,
-          name:
-            String(env?.EMAIL_FROM_NAME ?? "").trim() ||
-            EMAIL_FROM_NAME_POR_DEFECTO,
+          name: nombreRemitente,
+        },
+        replyTo: {
+          email: replyTo,
+          name: nombreRemitente,
         },
         to: [{ email: destinatario }],
         subject: asunto,
