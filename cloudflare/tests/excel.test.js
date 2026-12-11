@@ -15,6 +15,7 @@ import {
 
 const PEDIDO = {
   almacen: "8005",
+  codigo_pedido: "MSM-20261211-8005-0001",
   fecha: "2026-12-11T10:30:00+00:00",
   lineas: [
     {
@@ -36,6 +37,11 @@ test("nombre de archivo como el del antiguo app.py", () => {
   assert.equal(
     nombreArchivoExcel("8040", new Date(Date.UTC(2026, 0, 5))),
     "TubQuim_8040_2026-01-05.xlsx",
+  );
+  // Con código de pedido, el nombre lo lleva para trazabilidad.
+  assert.equal(
+    nombreArchivoExcel("8005", "2026-12-11", "MSM-20261211-8005-0001"),
+    "TubQuim_8005_2026-12-11_MSM-20261211-8005-0001.xlsx",
   );
 });
 
@@ -68,13 +74,14 @@ wb = openpyxl.load_workbook(sys.argv[1])
 assert wb.sheetnames == ["Pedido"], wb.sheetnames
 ws = wb["Pedido"]
 filas = list(ws.iter_rows(values_only=True))
-assert filas[0] == ("Fecha solicitud", "OB", "Comprador", "LM aux", "Cód Prov", "Proveedor", "Suc/planta", "Dir entr", "Nº artículo", "Descripción", "Autorizar cant"), filas[0]
-assert filas[1] == (datetime.datetime(2026, 12, 11), "31005896", 2668838, "00004014", "10381", None, 8040, "8005", "0400153", "DINFEX Antialgas", 20), filas[1]
-assert filas[2] == (datetime.datetime(2026, 12, 11), "14002291", 2668838, "00004014", "564689", None, 8040, "8005", "1600051", "PYTHON A2 Inund 2 P", 25), filas[2]
+assert filas[0] == ("Fecha solicitud", "OB", "Comprador", "LM aux", "Cód Prov", "Proveedor", "Suc/planta", "Dir entr", "Nº artículo", "Descripción", "Autorizar cant", "Código pedido"), filas[0]
+assert filas[1] == (datetime.datetime(2026, 12, 11), "31005896", 2668838, "00004014", "10381", None, 8040, "8005", "0400153", "DINFEX Antialgas", 20, "MSM-20261211-8005-0001"), filas[1]
+assert filas[2] == (datetime.datetime(2026, 12, 11), "14002291", 2668838, "00004014", "564689", None, 8040, "8005", "1600051", "PYTHON A2 Inund 2 P", 25, "MSM-20261211-8005-0001"), filas[2]
 # Tipos: fecha de verdad, LM aux y artículo como texto con sus ceros.
 assert ws["A2"].number_format == "yyyy-mm-dd", ws["A2"].number_format
 assert isinstance(ws["D2"].value, str) and ws["D2"].value == "00004014"
 assert isinstance(ws["I2"].value, str) and ws["I2"].value == "0400153"
+assert ws["L1"].value == "Código pedido" and ws["L2"].value == "MSM-20261211-8005-0001"
 assert ws.protection.sheet is True
 assert ws.protection.password == "F333", ws.protection.password
 print("openpyxl OK")
