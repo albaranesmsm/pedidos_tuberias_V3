@@ -16,10 +16,18 @@ gratuito, como alternativa a Streamlit. La versión de Streamlit (`app.py` y
 - Al confirmarse un pedido se genera el **Excel del pedido** con el
   formato del antiguo `app.py` de `pedidos-materiales.v2` y se envía
   por **correo con el Excel adjunto** (vía Brevo, ver «Correo de los
-  pedidos» más abajo). Si el correo sale, el pedido queda como
-  **enviado**; si el correo no está configurado o el envío falla,
-  queda como **pendiente** y un administrador puede reenviarlo o
-  descargar el Excel desde el panel.
+  pedidos» más abajo).
+- Cada pedido recibe un **código único** `MSM-AAAAMMDD-AAAA-NNNN`
+  que aparece en la web, en el asunto y el cuerpo del correo y en el
+  Excel, para poder seguirlo de principio a fin. El almacén puede
+  ver el estado de sus pedidos en la pestaña **Mis pedidos**, y el
+  panel tiene un resumen de **salud** con las incidencias (correos
+  que no han salido o han rebotado, pedidos sin confirmar…). Ver
+  «Trazabilidad, estados y confirmación del RPA».
+- La web lleva el **logo de Mahou San Miguel** y los colores
+  corporativos (rojo `#ED1C24`, blanco, negro y grises), sin
+  dependencias externas: el logo va embebido en el código
+  (`src/logo.js`, generado desde `assets/mahou-sanmiguel-logo.png`).
 - La dirección de la app será algo como
   `https://pedidos-tuberias.<tu-subdominio>.workers.dev`. El dominio
   `workers.dev` es **gratis** y no hace falta comprar ningún dominio.
@@ -80,9 +88,11 @@ Las tablas se crean con los archivos de `migrations/`:
 `0002_password_login.sql` (contraseñas y enlaces de activación),
 `0003_almacen_login.sql` (login de almacén: tabla `configuracion`,
 contador de intentos y columna `grupo` en pedidos para agrupar las
-líneas de un mismo pedido) y `0004_correo_pedidos.sql` (columnas
+líneas de un mismo pedido), `0004_correo_pedidos.sql` (columnas
 `email_enviado_at` y `email_error` en pedidos para el envío por
-correo).
+correo) y `0005_trazabilidad.sql` (código de pedido, seguimiento del
+correo y del RPA, registro de códigos y tabla de eventos de
+auditoría).
 
 - **Con comandos** (opción B): dentro de esta carpeta, ejecuta
   `npx wrangler d1 migrations apply pedidos-tuberias --remote`
@@ -91,10 +101,12 @@ correo).
 - **Sin comandos**: en el panel, abre tu base D1 → pestaña **Console**,
   pega el contenido de cada archivo de `migrations/` en orden y ejecútalo.
 
-Si la base ya existía con las migraciones 0001 a 0003 aplicadas, solo
-falta aplicar la 0004. Ojo: la 0003 y la 0004 se aplican **una sola
-vez** (sus `ALTER TABLE pedidos ADD COLUMN ...` fallarían si se
-repiten). Con `wrangler d1 migrations apply` no hay problema:
+Si la base ya existía con las migraciones 0001 a 0004 aplicadas, solo
+falta aplicar la 0005. Ojo: la 0003, la 0004 y la 0005 se aplican
+**una sola vez** (sus `ALTER TABLE pedidos ADD COLUMN ...` fallarían
+si se repiten). Aplica la 0005 **antes** de desplegar la versión con
+trazabilidad: el código nuevo guarda el código de pedido en las
+columnas que crea la migración. Con `wrangler d1 migrations apply` no hay problema:
 wrangler recuerda qué migraciones ya aplicó y no las repite.
 
 La base empieza vacía: al entrar al panel crearás primero los almacenes y
@@ -230,9 +242,13 @@ efectivos para él, y el pedido guarda esos valores finales.
 
 **Excel del pedido** (`src/excel.js`, sin dependencias). Hoja
 «Pedido» protegida con contraseña, archivo
-`TubQuim_{almacen}_{fecha}.xlsx` y columnas del antiguo:
+`TubQuim_{almacen}_{fecha}_{codigo}.xlsx` y columnas del antiguo:
 `Fecha solicitud | OB | Comprador | LM aux | Cód Prov | Proveedor |
 Suc/planta | Dir entr | Nº artículo | Descripción | Autorizar cant`,
+más una columna final **`Código pedido`** con el código único del
+pedido (las 11 originales quedan intactas y en el mismo orden; en
+pedidos antiguos sin código la celda va vacía y el archivo se llama
+como antes, `TubQuim_{almacen}_{fecha}.xlsx`),
 con `Comprador=2668838`, `LM aux=00004014` (texto, con sus ceros),
 `Suc/planta=8040`, `Proveedor` vacío y la fecha como fecha de Excel
 con formato `yyyy-mm-dd`. La contraseña de la hoja es la del antiguo
@@ -240,9 +256,12 @@ con formato `yyyy-mm-dd`. La contraseña de la hoja es la del antiguo
 Worker (si se pone vacía, la hoja va sin proteger).
 
 **Envío por correo** (`src/correo.js`, API de Brevo). Al confirmarse
-el pedido se envía un correo con el Excel adjunto, asunto «Pedido de
-materiales almacén {codigo} - {descripcion}» y el resumen de líneas
-en el cuerpo. Variables del Worker:
+el pedido se envía un correo con el Excel adjunto, asunto «Pedido
+{codigo_pedido} · Almacén {almacen} - {descripcion}» y el cuerpo con
+el código de pedido, el resumen de líneas y la petición de que la
+confirmación indique ese código. Se guarda el `messageId` que
+devuelve Brevo (`email_message_id`) para poder asociar después los
+eventos de entrega o rebote del webhook. Variables del Worker:
 
 | Nombre | Tipo | Valor |
 | --- | --- | --- |
@@ -255,20 +274,118 @@ en el cuerpo. Variables del Worker:
 El destinatario también se puede cambiar desde el panel (sección
 **Correo de pedidos**); el guardado ahí manda sobre `EMAIL_TO`.
 
-**Estados del pedido.** Al registrarse queda **pendiente**; si Brevo
-acepta el correo pasa a **enviado** y se guarda la fecha de envío
-(`email_enviado_at`). Si el correo no está configurado o el envío
-falla, sigue **pendiente** y el motivo queda guardado en
-`email_error` (por ejemplo `sin_configurar`). En el panel, cada
-pedido tiene botones **Reenviar correo** y **Descargar Excel**; el
-reenvío regenera el Excel desde las líneas guardadas (con el
-proveedor y el OB finales) y actualiza estado, fecha y motivo. Al
-almacén solo se le dice si el correo se envió o quedó pendiente, sin
-detalles técnicos.
+En el panel, cada pedido tiene botones **Reenviar correo** y
+**Descargar Excel**; el reenvío regenera el Excel desde las líneas
+guardadas (con el proveedor y el OB finales) y actualiza estado,
+fecha, `messageId` y motivo. Al almacén solo se le dice si el correo
+se envió o quedó pendiente, sin detalles técnicos.
 
-Para enviar de verdad solo falta: aplicar la migración `0004`,
-crear la cuenta de Brevo, verificar el remitente `EMAIL_FROM` y
-guardar el secret `BREVO_API_KEY` en el Worker.
+Para enviar de verdad solo falta: aplicar las migraciones `0004` y
+`0005`, crear la cuenta de Brevo, verificar el remitente
+`EMAIL_FROM` y guardar el secret `BREVO_API_KEY` en el Worker.
+
+## Trazabilidad, estados y confirmación del RPA
+
+**Código de pedido** (`src/trazabilidad.js`). Al confirmarse, cada
+pedido recibe un código único `MSM-AAAAMMDD-AAAA-NNNN`: día en
+Europe/Madrid, código del almacén y secuencia diaria de ese almacén
+con relleno a 4 dígitos (por ejemplo `MSM-20261211-8040-0001`). La
+unicidad la garantiza la tabla `pedido_codigos` (clave primaria en
+el código): si dos pedidos entran a la vez y colisionan, el Worker
+reintenta con el siguiente número. El código se muestra en la
+pantalla de éxito y en **Mis pedidos**, en el panel, en el asunto y
+el cuerpo del correo, en el nombre del Excel y en su última
+columna. Los pedidos anteriores a la migración `0005` no tienen
+código y la web muestra su grupo corto, como hasta ahora.
+
+**Estados visibles** (los mismos en la web del almacén y en el
+panel, con etiqueta de color y explicación):
+
+| Estado | Color | Significado |
+| --- | --- | --- |
+| Pendiente de envío | gris | Registrado; el correo aún no ha salido. |
+| Enviado | azul | Brevo aceptó el correo; esperando confirmación. |
+| Entregado | verde | Brevo confirmó la entrega en el buzón destino. |
+| Incidencia de correo | rojo | Rebote, bloqueo o spam según el webhook de Brevo. |
+| Confirmado | verde | El RPA ejecutó la orden correctamente. |
+| Incidencia | rojo | El RPA devolvió una incidencia (con su detalle). |
+
+Todo lo que le pasa a un pedido queda auditado en la tabla
+`pedido_eventos` (`creado`, `correo_enviado`, `correo_error`,
+`correo_entregado`, `correo_rebotado`, `rpa_confirmado`,
+`rpa_incidencia`, `reenviado`), incluidos los eventos del webhook
+que no se pudieron asociar a ningún pedido.
+
+**Webhook de Brevo** (`POST /api/brevo/webhook`). Para saber si el
+correo llegó de verdad o rebotó hay que configurar en Brevo un
+webhook transaccional:
+
+1. Genera un token largo y aleatorio y guárdalo en el Worker como
+   secret `BREVO_WEBHOOK_TOKEN`.
+2. En Brevo, ve a **Settings → Webhooks** (o **Transactional →
+   Settings → Webhook**) y crea un webhook con la URL
+   `https://<tu-app>.workers.dev/api/brevo/webhook?token=EL_TOKEN`
+   (también se acepta el token en la cabecera `X-Brevo-Token` o como
+   `Authorization: Bearer`, si tu configuración lo permite).
+3. Marca los eventos `delivered`, `hard_bounce`, `soft_bounce`,
+   `blocked`, `spam`, `invalid_email` y `error`.
+
+El Worker localiza el pedido por el `message-id` del evento (acepta
+las variantes `message-id`, `messageId`, `message_id`…) y lo pasa a
+**entregado** (guardando `email_entregado_at`) o a **incidencia de
+correo** con el motivo. Con el token válido responde 200 aunque no
+encuentre el pedido, para que Brevo no reintente el aviso; sin
+`BREVO_WEBHOOK_TOKEN` configurado responde 503 y con token erróneo
+401.
+
+**Confirmación del RPA.** Cuando el correo de pedidos vaya a un RPA
+de la compañía, este devolverá un correo de confirmación con el OK
+o las incidencias. La app ya guarda el resultado
+(`rpa_estado`, `rpa_detalle`, `rpa_at`) y lo muestra al almacén en
+**Mis pedidos** y en el panel. Hoy se puede registrar de dos formas:
+
+- **A mano desde el panel**: botones **Marcar confirmado** y
+  **Marcar incidencia** en cada pedido (con detalle opcional), para
+  cuando llegue el correo del RPA a la bandeja de siempre.
+- **Por HTTP**: `POST /api/rpa/confirmacion` con cabecera
+  `X-RPA-Token` (secret `RPA_WEBHOOK_TOKEN` del Worker) y cuerpo
+  `{ "codigo_pedido": "MSM-...", "resultado": "ok" }` o
+  `{ "codigo_pedido": "MSM-...", "resultado": "incidencia",
+  "detalle": "..." }`. Sirve si el RPA o un sistema intermedio
+  puede llamar por HTTP al terminar.
+
+Vías futuras para automatizarlo del todo, cuando se decida:
+
+1. **El webhook anterior**, si el RPA o la plataforma que lo aloja
+   puede hacer una llamada HTTP al terminar cada orden (la opción
+   más limpia: el código de pedido va en el asunto y en el Excel).
+2. **Revisión automática de la bandeja de confirmaciones**: un
+   proceso periódico que lea el buzón donde el RPA responde (Gmail
+   API con OAuth de la cuenta de pedidos, o un buzón dedicado para
+   confirmaciones), busque el código `MSM-...` en el asunto o el
+   cuerpo, interprete si es OK o incidencia y llame a
+   `POST /api/rpa/confirmacion`. Hoy la app no tiene acceso a esa
+   bandeja, así que de momento el registro es manual o por webhook.
+3. **Brevo inbound parsing** con dominio propio: si algún día la
+   app tiene un dominio en Cloudflare/Brevo, las respuestas del RPA
+   podrían llegar a una dirección de ese dominio y Brevo las
+   reenviaría por webhook a un endpoint parecido al de confirmación.
+
+**Salud y alertas.** El panel abre con un resumen de incidencias:
+pedidos pendientes sin enviar, con error de correo, rebotados,
+incidencias del RPA y enviados sin confirmación del RPA de más de
+48 horas, con la lista de pedidos afectados y sus acciones
+(reenviar, descargar Excel, marcar respuesta RPA). El mismo informe
+está en `GET /api/admin/salud` (contadores y pedidos por categoría)
+para poder programar una revisión diaria externa que avise si hay
+algo en esas listas; de momento no hay cron dentro del Worker.
+
+**Mis pedidos.** Con su sesión, cada almacén ve en la pestaña
+**Mis pedidos** solo sus pedidos, agrupados por código, con fecha,
+líneas, unidades, estado con su explicación y el detalle del RPA si
+lo hay; el botón **Ver detalle** despliega las líneas. Por API:
+`GET /api/almacen/pedidos` y `GET /api/almacen/pedidos/:codigo`
+(404 si el código es de otro almacén).
 
 ## Opción futura: entrar con Google
 
@@ -313,13 +430,23 @@ siguiendo después el paso 6 contra la base local (`--local` en vez de
   `almacen` del cuerpo se ignora: manda el almacén de la sesión.
 - `GET /api/catalog` devuelve el proveedor y el OB efectivos para el
   almacén de la sesión, y la respuesta de `POST /api/orders` trae las
-  líneas con esos valores finales, el `estado` (`enviado` o
-  `pendiente`), `correo_enviado` y un `mensaje` para enseñar al
+  líneas con esos valores finales, el `codigo_pedido`, el `estado`
+  (`enviado` o `pendiente`), el `estado_visible` con su etiqueta y
+  descripción, `correo_enviado` y un `mensaje` para enseñar al
   almacén.
+- `GET /api/almacen/pedidos` lista los pedidos del almacén de la
+  sesión agrupados por código y con su estado visible;
+  `GET /api/almacen/pedidos/:codigo` da el detalle con líneas.
+- Integraciones con token: `POST /api/brevo/webhook` (secret
+  `BREVO_WEBHOOK_TOKEN`) y `POST /api/rpa/confirmacion` (secret
+  `RPA_WEBHOOK_TOKEN`, cabecera `X-RPA-Token`). Sin el secret
+  configurado responden 503; con token erróneo, 401.
 - En el panel: `GET`/`POST /api/admin/correo-destinatario` lee y
   cambia el destinatario, `POST /api/admin/pedidos/:grupo/reenviar`
-  reenvía el correo de un pedido y
-  `GET /api/admin/pedidos/:grupo/excel` descarga su Excel.
+  reenvía el correo de un pedido,
+  `GET /api/admin/pedidos/:grupo/excel` descarga su Excel,
+  `POST /api/admin/pedidos/:grupo/rpa` marca a mano la respuesta del
+  RPA y `GET /api/admin/salud` da el informe de incidencias.
 
 ## Límites del plan gratuito
 
