@@ -47,6 +47,14 @@
 //   GET    /api/admin/pedidos/:grupo/excel     descarga el Excel del pedido
 //   POST   /api/admin/pedidos/:grupo/rpa       marca a mano la respuesta
 //                                              del RPA { resultado, detalle? }
+//   POST   /api/admin/rpa/procesar-correo      analiza un correo de
+//                                              respuesta del RPA P174
+//                                              { from, subject, body,
+//                                              adjuntos,
+//                                              filas_respuesta? } y
+//                                              aplica el resultado y
+//                                              la OA por línea si
+//                                              localiza el pedido
 //   GET    /api/admin/orders.csv        GET  /api/admin/materials.csv
 //   GET    /api/admin/admins            POST /api/admin/admins   (solo superadmin)
 //   POST   /api/admin/admins/:email/invite  enlace de activación (solo superadmin)
@@ -91,6 +99,7 @@ import { publicPage, adminPage, setupPage } from "./pages.js";
 import { proveedorObFinales } from "./reglas.js";
 import { generarExcelPedido, nombreArchivoExcel } from "./excel.js";
 import { enviarCorreoPedido, EMAIL_TO_POR_DEFECTO } from "./correo.js";
+import { analizarCorreoRpa, filaRespuestaOk } from "./rpa-correo.js";
 import {
   prefijoCodigoPedido,
   formatearCodigoPedido,
@@ -1015,6 +1024,260 @@ async function handleRpaConfirmacion(request, env, url) {
   return json({ ok: true, codigo_pedido: codigo, ...aplicado });
 }
 
+/**
+ * Pedidos recientes de un almacén aún sin respuesta del RPA, como
+ * candidatos cuando el correo de respuesta no trae el código de
+ * pedido (solo el almacén, en el nombre TubQuim_AAAA_ del adjunto).
+ */
+async function candidatosSinConfirmacionRpa(env, almacen) {
+  const { results } = await env.DB.prepare(
+    "SELECT * FROM pedidos WHERE almacen = ? ORDER BY id DESC LIMIT ?",
+  )
+    .bind(almacen, 200)
+    .all();
+  return agruparPedidos(results)
+    .filter((p) => !p.rpa_estado)
+    .slice(0, 10)
+    .map(({ lineas, ...resumen }) => resumen);
+}
+
+/**
+ * POST /api/admin/rpa/procesar-correo { from, subject, body,
+ * adjuntos, filas_respuesta? }
+ * Lector de los correos de respuesta del RPA P174
+ * (robot1@mahou-sanmiguel.com): analiza el correo con
+ * analizarCorreoRpa y, si localiza el pedido por su código
+ * MSM-AAAAMMDD-AAAA-NNNN (asunto, cuerpo o nombre del adjunto),
+ * aplica la confirmación o la incidencia igual que el webhook RPA.
+ * Si vienen las filas del Excel de respuesta ya extraídas
+ * (filas_respuesta: [{ codigo_articulo, oa, resultado }], columnas
+ * I, L y M del adjunto), guarda la OA y el resultado en cada línea
+ * del pedido y el veredicto sale de ellas: confirmado solo si
+ * todas las líneas están «OK» y con OA; incidencia si alguna no
+ * está OK, no tiene OA o no viene en la respuesta. Si no hay
+ * código pero sí almacén (patrón TubQuim_AAAA_ del adjunto), no
+ * aplica nada y devuelve los pedidos recientes de ese almacén sin
+ * confirmación como candidatos, para marcarlo a mano desde el
+ * panel. Sirve igual para un pegado manual del correo que para un
+ * futuro lector automático de la bandeja que reciba las respuestas
+ * (que tendrá que abrir el XLSX adjunto y extraer I/L/M). Solo
+ * administradores (la ruta va bajo /api/admin/).
+ */
+async function handleProcesarCorreoRpa(request, env) {
+  const body = await readJsonBody(request);
+  if (!body) return erroresJson(["Cuerpo JSON no válido."], 400);
+  const analisis = analizarCorreoRpa({
+    from: body.from ?? body.remitente ?? "",
+    subject: body.subject ?? body.asunto ?? "",
+    body: body.body ?? body.cuerpo ?? body.texto ?? "",
+    adjuntos: body.adjuntos ?? body.attachments ?? [],
+    filas_respuesta:
+      body.filas_respuesta ?? body.filas ?? body.lineas_respuesta ?? [],
+  });
+
+  if (!analisis.es_rpa) {
+    return json({
+      ok: false,
+      aplicado: false,
+      analisis,
+      mensaje: analisis.detalle,
+    });
+  }
+  if (!analisis.resultado) {
+    return json({
+      ok: false,
+      aplicado: false,
+      analisis,
+      candidatos: analisis.almacen
+        ? await candidatosSinConfirmacionRpa(env, analisis.almacen)
+        : [],
+      mensaje: analisis.detalle,
+    });
+  }
+
+  if (analisis.codigo_pedido) {
+    const { results } = await env.DB.prepare(
+      "SELECT * FROM pedidos WHERE codigo_pedido = ? ORDER BY id",
+    )
+      .bind(analisis.codigo_pedido)
+      .all();
+    if (results.length) {
+      const primera = results[0];
+
+      // Filas del Excel de respuesta: se casan con las líneas del
+      // pedido por código de artículo (cada fila consume una línea,
+      // por si un artículo se repitiera) y se guarda OA/resultado
+      // en cada una. Las líneas sin fila o con fila no OK/sin OA
+      // hacen el pedido incidencia aunque el cuerpo diga éxito.
+      const filas = analisis.filas_respuesta;
+      const lineasActualizadas = [];
+      const filasSinCoincidencia = [];
+      let resultadoFinal = analisis.resultado;
+      let incidenciasFinales = analisis.incidencias;
+      let detalleFinal = analisis.detalle;
+      if (filas.length) {
+        const pendientes = [...results];
+        const estadoPorLinea = new Map();
+        for (const fila of filas) {
+          const indice = pendientes.findIndex(
+            (l) =>
+              String(l.codigo_material).trim().toUpperCase() ===
+              fila.codigo_articulo.trim().toUpperCase(),
+          );
+          if (indice < 0) {
+            filasSinCoincidencia.push(fila);
+            continue;
+          }
+          const [linea] = pendientes.splice(indice, 1);
+          estadoPorLinea.set(linea.id, fila);
+        }
+        const malas = results.filter((linea) => {
+          const fila = estadoPorLinea.get(linea.id);
+          return !fila || !filaRespuestaOk(fila);
+        });
+        incidenciasFinales = malas.length;
+        resultadoFinal = malas.length ? "incidencia" : "ok";
+        const oas = [
+          ...new Set(filas.map((f) => f.oa).filter(Boolean)),
+        ];
+        detalleFinal =
+          resultadoFinal === "ok"
+            ? "El RPA P174 confirmó que la orden se ejecutó " +
+              "correctamente (todas las líneas OK)" +
+              (oas.length ? `. OA generada/s: ${oas.join(", ")}.` : ".")
+            : `El RPA P174 encontró ${malas.length} incidencia/s al ` +
+              "ejecutar la orden: " +
+              malas
+                .map((linea) => {
+                  const fila = estadoPorLinea.get(linea.id);
+                  return fila
+                    ? `${linea.codigo_material}: ` +
+                        `${fila.resultado || "sin resultado"}` +
+                        (fila.oa ? ` (OA ${fila.oa})` : " (sin OA)")
+                    : `${linea.codigo_material}: sin fila en la ` +
+                        "respuesta del RPA";
+                })
+                .join("; ") +
+              "." +
+              (oas.length ? ` OA generada/s: ${oas.join(", ")}.` : "");
+
+        const yaIgual =
+          primera.rpa_estado ===
+            (resultadoFinal === "ok" ? "confirmado" : "incidencia") &&
+          results.every((linea) => {
+            const fila = estadoPorLinea.get(linea.id);
+            return (
+              !fila ||
+              ((linea.oa ?? null) === fila.oa &&
+                (linea.resultado_rpa ?? null) === fila.resultado)
+            );
+          });
+        if (!yaIgual) {
+          for (const linea of results) {
+            const fila = estadoPorLinea.get(linea.id);
+            if (!fila) continue;
+            await env.DB.prepare(
+              "UPDATE pedidos SET oa = ?, resultado_rpa = ? WHERE id = ?",
+            )
+              .bind(fila.oa, fila.resultado, linea.id)
+              .run();
+            lineasActualizadas.push({
+              codigo: linea.codigo_material,
+              oa: fila.oa,
+              resultado: fila.resultado,
+            });
+          }
+        }
+      }
+
+      const rpaEstado =
+        resultadoFinal === "ok" ? "confirmado" : "incidencia";
+      if (
+        primera.rpa_estado === rpaEstado &&
+        !lineasActualizadas.length
+      ) {
+        // Reprocesar el mismo correo (p. ej. el lector de bandeja lo
+        // ve dos veces) no debe duplicar eventos ni fechas.
+        return json({
+          ok: true,
+          aplicado: false,
+          ya_registrado: true,
+          analisis,
+          codigo_pedido: analisis.codigo_pedido,
+          grupo: primera.grupo,
+          rpa_estado: primera.rpa_estado,
+          rpa_detalle: primera.rpa_detalle ?? null,
+          rpa_at: primera.rpa_at ?? null,
+          estado_visible: estadoVisible(primera),
+          lineas: results.map((l) => ({
+            codigo: l.codigo_material,
+            oa: l.oa ?? null,
+            resultado: l.resultado_rpa ?? null,
+          })),
+          mensaje:
+            `El pedido ${analisis.codigo_pedido} ya constaba como ` +
+            (rpaEstado === "confirmado"
+              ? "confirmado por el RPA."
+              : "con incidencia del RPA."),
+        });
+      }
+      const aplicado = await aplicarRespuestaRpa(
+        env,
+        primera,
+        resultadoFinal,
+        detalleFinal,
+        "correo RPA P174",
+      );
+      return json({
+        ok: true,
+        aplicado: true,
+        analisis,
+        codigo_pedido: analisis.codigo_pedido,
+        grupo: primera.grupo,
+        ...aplicado,
+        lineas: lineasActualizadas,
+        ...(filasSinCoincidencia.length
+          ? { filas_sin_coincidencia: filasSinCoincidencia }
+          : {}),
+        mensaje:
+          resultadoFinal === "ok"
+            ? `Pedido ${analisis.codigo_pedido} confirmado por el RPA P174.`
+            : `Pedido ${analisis.codigo_pedido} marcado con ` +
+              `${incidenciasFinales} incidencia/s del RPA P174.`,
+      });
+    }
+  }
+
+  // Sin código, o con un código que no existe en la base: no se
+  // aplica nada a ciegas; se proponen los pedidos sin confirmación
+  // del almacén que trae el adjunto, si lo hay.
+  const candidatos = analisis.almacen
+    ? await candidatosSinConfirmacionRpa(env, analisis.almacen)
+    : [];
+  return json({
+    ok: false,
+    aplicado: false,
+    analisis,
+    candidatos,
+    mensaje: analisis.codigo_pedido
+      ? `El correo trae el código ${analisis.codigo_pedido}, pero no ` +
+        "existe ningún pedido con ese código; no se ha aplicado nada." +
+        (candidatos.length
+          ? ` Estos son los pedidos recientes del almacén ` +
+            `${analisis.almacen} sin confirmación del RPA, por si ` +
+            "alguno es el suyo."
+          : "")
+      : candidatos.length
+        ? "El correo del RPA no trae el código de pedido; no se ha " +
+          `aplicado nada. Estos son los pedidos recientes del almacén ` +
+          `${analisis.almacen} sin confirmación del RPA: marca el ` +
+          "correcto desde el panel."
+        : "El correo del RPA no trae ni el código de pedido ni el " +
+          "almacén en el adjunto; no se ha podido localizar el pedido " +
+          "y no se ha aplicado nada.",
+  });
+}
+
 // ---------- Manejadores de administración ----------
 
 async function handleSaveMaterial(request, env) {
@@ -1719,6 +1982,9 @@ export async function handleRequest(request, env) {
       if (method === "GET" && path === "/api/admin/salud") {
         return handleSalud(env);
       }
+      if (method === "POST" && path === "/api/admin/rpa/procesar-correo") {
+        return handleProcesarCorreoRpa(request, env);
+      }
       const pedidoGrupo = path.match(
         /^\/api\/admin\/pedidos\/([^/]+)\/(reenviar|excel|rpa)$/,
       );
@@ -1739,6 +2005,7 @@ export async function handleRequest(request, env) {
             "codigo_material", "descripcion", "proveedor", "ob_value",
             "cantidad", "estado", "email_enviado_at", "email_entregado_at",
             "email_message_id", "email_error", "rpa_estado", "rpa_detalle",
+            "oa", "resultado_rpa",
             "rpa_at",
           ]),
           "pedidos.csv",
