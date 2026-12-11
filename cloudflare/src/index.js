@@ -5,12 +5,17 @@
 //   POST /api/almacen/login    entra con { almacen, password }
 //   POST /api/almacen/logout   cierra la sesión de almacén
 //   GET  /api/almacen/sesion   almacén de la sesión o 401
-//   GET  /api/catalog      materiales permitidos para ese almacén y disclaimer
+//   GET  /api/catalog      materiales permitidos para ese almacén y
+//                          disclaimer, con el proveedor/OB efectivos
+//                          para ese almacén (reglas del antiguo app.py)
 //   POST /api/orders       registra un pedido de varias líneas
 //                          { lineas: [{ codigo, cantidad }, ...] }; el
 //                          almacén sale de la sesión, nunca del cuerpo.
 //                          Se acepta también el formato antiguo de una
-//                          línea { codigo_material, cantidad }.
+//                          línea { codigo_material, cantidad }. Al
+//                          registrarlo genera el Excel del pedido y lo
+//                          envía por correo (Brevo) si está configurado:
+//                          estado 'enviado' si sale, 'pendiente' si no.
 //
 // Administradores (sesión + fila en la tabla admins):
 //   GET    /admin
@@ -21,7 +26,11 @@
 //   DELETE /api/admin/almacenes/:codigo
 //   GET    /api/admin/disclaimer        PUT  /api/admin/disclaimer
 //   POST   /api/admin/almacen-password  cambia la contraseña común de almacenes
+//   GET    /api/admin/correo-destinatario   correo destino de los pedidos
+//   POST   /api/admin/correo-destinatario   lo cambia (configuracion.email_to)
 //   GET    /api/admin/pedidos           (últimos 200)
+//   POST   /api/admin/pedidos/:grupo/reenviar  reenvía el correo del pedido
+//   GET    /api/admin/pedidos/:grupo/excel     descarga el Excel del pedido
 //   GET    /api/admin/orders.csv        GET  /api/admin/materials.csv
 //   GET    /api/admin/admins            POST /api/admin/admins   (solo superadmin)
 //   POST   /api/admin/admins/:email/invite  enlace de activación (solo superadmin)
@@ -63,6 +72,9 @@ import {
   LOCKOUT_MS,
 } from "./passwords.js";
 import { publicPage, adminPage, setupPage } from "./pages.js";
+import { proveedorObFinales } from "./reglas.js";
+import { generarExcelPedido, nombreArchivoExcel } from "./excel.js";
+import { enviarCorreoPedido, EMAIL_TO_POR_DEFECTO } from "./correo.js";
 
 const SECURITY_HEADERS = {
   "X-Content-Type-Options": "nosniff",
@@ -177,6 +189,87 @@ async function listPedidos(db, limit = 200) {
     .bind(limit)
     .all();
   return results;
+}
+
+async function getConfiguracion(db, clave) {
+  const row = await db
+    .prepare("SELECT valor FROM configuracion WHERE clave = ?")
+    .bind(clave)
+    .first();
+  return row ? row.valor : null;
+}
+
+async function setConfiguracion(db, clave, valor) {
+  await db
+    .prepare(
+      "INSERT INTO configuracion (clave, valor, updated_at) VALUES (?, ?, ?) " +
+        "ON CONFLICT(clave) DO UPDATE SET valor = excluded.valor, " +
+        "updated_at = excluded.updated_at",
+    )
+    .bind(clave, valor, new Date().toISOString())
+    .run();
+}
+
+const CLAVE_EMAIL_TO = "email_to";
+
+/**
+ * Correo destino de los pedidos: manda el que un administrador haya
+ * guardado desde el panel (configuracion.email_to); si no, la variable
+ * EMAIL_TO del Worker; y si tampoco, el destinatario por defecto.
+ */
+async function destinatarioPedidos(env) {
+  const guardado = await getConfiguracion(env.DB, CLAVE_EMAIL_TO);
+  if (guardado && guardado.trim()) return { email: guardado.trim(), origen: "panel" };
+  if (env.EMAIL_TO && String(env.EMAIL_TO).trim()) {
+    return { email: String(env.EMAIL_TO).trim(), origen: "variable" };
+  }
+  return { email: EMAIL_TO_POR_DEFECTO, origen: "defecto" };
+}
+
+/**
+ * Genera el Excel de un pedido ya registrado y lo envía por correo.
+ * Actualiza las líneas del grupo: 'enviado' + email_enviado_at si Brevo
+ * lo acepta; 'pendiente' + email_error con el motivo si no. Nunca
+ * lanza: el pedido ya está registrado pase lo que pase con el correo.
+ * pedido: { grupo, almacen, descripcion, fecha, lineas } con
+ * proveedor/OB finales en cada línea.
+ */
+async function enviarPedidoPorCorreo(env, pedido) {
+  let resultado;
+  try {
+    const excel = generarExcelPedido(pedido, { password: env.EXCEL_PASSWORD });
+    const { email } = await destinatarioPedidos(env);
+    resultado = await enviarCorreoPedido(
+      env,
+      { ...pedido, destinatario: email },
+      excel,
+      nombreArchivoExcel(pedido.almacen, pedido.fecha),
+    );
+  } catch (err) {
+    resultado = {
+      enviado: false,
+      motivo: "error_interno",
+      detalle: String(err?.message ?? err).slice(0, 300),
+    };
+  }
+  if (resultado.enviado) {
+    await env.DB.prepare(
+      "UPDATE pedidos SET estado = 'enviado', email_enviado_at = ?, " +
+        "email_error = NULL WHERE grupo = ?",
+    )
+      .bind(new Date().toISOString(), pedido.grupo)
+      .run();
+  } else {
+    const motivo = resultado.detalle
+      ? `${resultado.motivo}: ${resultado.detalle}`
+      : resultado.motivo;
+    await env.DB.prepare(
+      "UPDATE pedidos SET estado = 'pendiente', email_error = ? WHERE grupo = ?",
+    )
+      .bind(motivo.slice(0, 500), pedido.grupo)
+      .run();
+  }
+  return resultado;
 }
 
 // ---------- Autorización de administradores ----------
@@ -398,15 +491,20 @@ async function handleCatalog(request, env) {
   ]);
   return json({
     almacen: { codigo: almacen.codigo, descripcion: almacen.descripcion },
-    materiales: materiales.map((m) => ({
-      codigo: m.codigo,
-      descripcion: m.descripcion,
-      proveedor: m.proveedor,
-      ob: m.ob_value,
-      ob_value: m.ob_value,
-      multiplo: m.multiplo,
-      maximo: m.maximo,
-    })),
+    // Proveedor y OB efectivos para este almacén (reglas del antiguo
+    // app.py), que son los que llevará el pedido si se confirma.
+    materiales: materiales.map((m) => {
+      const finales = proveedorObFinales(m, almacen.codigo);
+      return {
+        codigo: m.codigo,
+        descripcion: m.descripcion,
+        proveedor: finales.proveedor,
+        ob: finales.ob,
+        ob_value: finales.ob,
+        multiplo: m.multiplo,
+        maximo: m.maximo,
+      };
+    }),
     disclaimer,
   });
 }
@@ -487,36 +585,64 @@ async function handleCreateOrder(request, env) {
 
   const fecha = new Date().toISOString().replace(/\.\d{3}Z$/, "+00:00");
   const grupo = crypto.randomUUID();
-  const statements = lineas.map(({ material, cantidad }) =>
+  // Proveedor y OB finales según el almacén (reglas del antiguo
+  // app.py): son los que se guardan y los que salen en el Excel.
+  const lineasFinales = lineas.map(({ material, cantidad }) => {
+    const finales = proveedorObFinales(material, almacen.codigo);
+    return {
+      codigo: material.codigo,
+      descripcion: material.descripcion,
+      proveedor: finales.proveedor,
+      ob: finales.ob,
+      cantidad,
+    };
+  });
+  const statements = lineasFinales.map((linea) =>
     env.DB.prepare(
       "INSERT INTO pedidos (fecha, almacen, codigo_material, descripcion, proveedor, ob_value, cantidad, grupo) " +
         "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
     ).bind(
       fecha,
       almacen.codigo,
-      material.codigo,
-      material.descripcion,
-      material.proveedor,
-      material.ob_value,
-      cantidad,
+      linea.codigo,
+      linea.descripcion,
+      linea.proveedor,
+      linea.ob,
+      linea.cantidad,
       grupo,
     ),
   );
   const resultados = await env.DB.batch(statements);
+
+  // Con el pedido ya registrado (estado 'pendiente'), se genera el
+  // Excel y se intenta enviar por correo. Si sale, queda 'enviado';
+  // si no, 'pendiente' con el motivo, para reenviarlo desde el panel.
+  // Al almacén solo se le dice si se envió o quedó pendiente, sin
+  // detalles técnicos.
+  const envio = await enviarPedidoPorCorreo(env, {
+    grupo,
+    almacen: almacen.codigo,
+    descripcion: almacen.descripcion,
+    fecha,
+    lineas: lineasFinales,
+  });
+
   return json(
     {
       ok: true,
       grupo,
       almacen: almacen.codigo,
       descripcion: almacen.descripcion,
-      total_lineas: lineas.length,
-      lineas: lineas.map(({ material, cantidad }, i) => ({
+      total_lineas: lineasFinales.length,
+      estado: envio.enviado ? "enviado" : "pendiente",
+      correo_enviado: envio.enviado,
+      mensaje: envio.enviado
+        ? "Pedido registrado y enviado por correo con el Excel adjunto."
+        : "Pedido registrado. El envío por correo queda pendiente; " +
+          "un administrador podrá reenviarlo desde el panel.",
+      lineas: lineasFinales.map((linea, i) => ({
         id: resultados[i]?.meta?.last_row_id ?? null,
-        codigo: material.codigo,
-        descripcion: material.descripcion,
-        proveedor: material.proveedor,
-        ob: material.ob_value,
-        cantidad,
+        ...linea,
       })),
     },
     201,
@@ -669,6 +795,99 @@ async function handleSaveAlmacenPassword(request, env) {
     env.DB.prepare("DELETE FROM intentos_almacen"),
   ]);
   return json({ ok: true });
+}
+
+/** GET /api/admin/correo-destinatario — destino actual de los pedidos. */
+async function handleGetCorreoDestinatario(env) {
+  const { email, origen } = await destinatarioPedidos(env);
+  return json({ email_to: email, origen });
+}
+
+/**
+ * POST /api/admin/correo-destinatario { email_to }
+ * Cambia el correo al que se envían los pedidos. Se guarda en
+ * configuracion y manda sobre la variable EMAIL_TO del Worker.
+ */
+async function handleSaveCorreoDestinatario(request, env) {
+  const body = await readJsonBody(request);
+  if (!body) return erroresJson(["Cuerpo JSON no válido."], 400);
+  const email = normalizeEmail(body.email_to ?? body.email);
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+    return erroresJson(["Escribe un correo electrónico válido."], 400);
+  }
+  await setConfiguracion(env.DB, CLAVE_EMAIL_TO, email);
+  return json({ ok: true, email_to: email, origen: "panel" });
+}
+
+/**
+ * Carga un pedido completo por su grupo, con la forma que necesitan el
+ * Excel y el correo. Las líneas guardadas ya llevan el proveedor y el
+ * OB finales, así que no se vuelven a aplicar las reglas.
+ */
+async function cargarPedidoGrupo(env, grupo) {
+  const { results } = await env.DB.prepare(
+    "SELECT * FROM pedidos WHERE grupo = ? ORDER BY id",
+  )
+    .bind(grupo)
+    .all();
+  if (!results.length) return null;
+  const primera = results[0];
+  const almacen = await env.DB.prepare(
+    "SELECT codigo, descripcion FROM direcciones WHERE codigo = ?",
+  )
+    .bind(primera.almacen)
+    .first();
+  return {
+    grupo,
+    almacen: primera.almacen,
+    descripcion: almacen ? almacen.descripcion : "",
+    fecha: primera.fecha,
+    lineas: results.map((p) => ({
+      codigo: p.codigo_material,
+      descripcion: p.descripcion,
+      proveedor: p.proveedor,
+      ob: p.ob_value,
+      cantidad: p.cantidad,
+    })),
+  };
+}
+
+/** POST /api/admin/pedidos/:grupo/reenviar — reenvía el correo del pedido. */
+async function handleReenviarPedido(env, grupoRaw) {
+  const pedido = await cargarPedidoGrupo(env, decodeURIComponent(grupoRaw));
+  if (!pedido) return erroresJson(["Pedido inexistente."], 404);
+  const envio = await enviarPedidoPorCorreo(env, pedido);
+  return json({
+    ok: envio.enviado,
+    grupo: pedido.grupo,
+    estado: envio.enviado ? "enviado" : "pendiente",
+    correo_enviado: envio.enviado,
+    mensaje: envio.enviado
+      ? `Correo del pedido enviado a ${envio.destinatario}.`
+      : envio.motivo === "sin_configurar"
+        ? "El correo todavía no está configurado (faltan BREVO_API_KEY " +
+          "o EMAIL_FROM en el Worker); el pedido sigue pendiente."
+        : "No se ha podido enviar el correo; el pedido sigue pendiente. " +
+          "Revisa el motivo en la tabla de pedidos.",
+  });
+}
+
+/** GET /api/admin/pedidos/:grupo/excel — descarga el Excel del pedido. */
+async function handleDescargarExcelPedido(env, grupoRaw) {
+  const pedido = await cargarPedidoGrupo(env, decodeURIComponent(grupoRaw));
+  if (!pedido) return erroresJson(["Pedido inexistente."], 404);
+  const excel = generarExcelPedido(pedido, { password: env.EXCEL_PASSWORD });
+  return new Response(excel, {
+    status: 200,
+    headers: {
+      ...SECURITY_HEADERS,
+      "Content-Type":
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+      "Content-Disposition":
+        `attachment; filename="${nombreArchivoExcel(pedido.almacen, pedido.fecha)}"`,
+      "Cache-Control": "no-store",
+    },
+  });
 }
 
 async function countSuperadmins(db) {
@@ -1008,8 +1227,23 @@ export async function handleRequest(request, env) {
       if (method === "POST" && path === "/api/admin/almacen-password") {
         return handleSaveAlmacenPassword(request, env);
       }
+      if (method === "GET" && path === "/api/admin/correo-destinatario") {
+        return handleGetCorreoDestinatario(env);
+      }
+      if (method === "POST" && path === "/api/admin/correo-destinatario") {
+        return handleSaveCorreoDestinatario(request, env);
+      }
       if (method === "GET" && path === "/api/admin/pedidos") {
         return json({ pedidos: await listPedidos(env.DB, 200) });
+      }
+      const pedidoGrupo = path.match(
+        /^\/api\/admin\/pedidos\/([^/]+)\/(reenviar|excel)$/,
+      );
+      if (pedidoGrupo && method === "POST" && pedidoGrupo[2] === "reenviar") {
+        return handleReenviarPedido(env, pedidoGrupo[1]);
+      }
+      if (pedidoGrupo && method === "GET" && pedidoGrupo[2] === "excel") {
+        return handleDescargarExcelPedido(env, pedidoGrupo[1]);
       }
       if (method === "GET" && path === "/api/admin/orders.csv") {
         const pedidos = await listPedidos(env.DB, 10000);
@@ -1017,6 +1251,7 @@ export async function handleRequest(request, env) {
           toCsv(pedidos, [
             "id", "grupo", "fecha", "almacen", "codigo_material", "descripcion",
             "proveedor", "ob_value", "cantidad", "estado",
+            "email_enviado_at", "email_error",
           ]),
           "pedidos.csv",
         );
