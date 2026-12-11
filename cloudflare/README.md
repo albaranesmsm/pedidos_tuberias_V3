@@ -90,9 +90,10 @@ Las tablas se crean con los archivos de `migrations/`:
 contador de intentos y columna `grupo` en pedidos para agrupar las
 líneas de un mismo pedido), `0004_correo_pedidos.sql` (columnas
 `email_enviado_at` y `email_error` en pedidos para el envío por
-correo) y `0005_trazabilidad.sql` (código de pedido, seguimiento del
+correo), `0005_trazabilidad.sql` (código de pedido, seguimiento del
 correo y del RPA, registro de códigos y tabla de eventos de
-auditoría).
+auditoría) y `0006_oa_resultado_rpa.sql` (OA y resultado del RPA
+por línea de pedido).
 
 - **Con comandos** (opción B): dentro de esta carpeta, ejecuta
   `npx wrangler d1 migrations apply pedidos-tuberias --remote`
@@ -101,12 +102,12 @@ auditoría).
 - **Sin comandos**: en el panel, abre tu base D1 → pestaña **Console**,
   pega el contenido de cada archivo de `migrations/` en orden y ejecútalo.
 
-Si la base ya existía con las migraciones 0001 a 0004 aplicadas, solo
-falta aplicar la 0005. Ojo: la 0003, la 0004 y la 0005 se aplican
-**una sola vez** (sus `ALTER TABLE pedidos ADD COLUMN ...` fallarían
-si se repiten). Aplica la 0005 **antes** de desplegar la versión con
-trazabilidad: el código nuevo guarda el código de pedido en las
-columnas que crea la migración. Con `wrangler d1 migrations apply` no hay problema:
+Si la base ya existía con las migraciones 0001 a 0005 aplicadas, solo
+falta aplicar la 0006. Ojo: la 0003, la 0004, la 0005 y la 0006 se
+aplican **una sola vez** (sus `ALTER TABLE pedidos ADD COLUMN ...`
+fallarían si se repiten). Aplica la 0005 y la 0006 **antes** de
+desplegar la versión con trazabilidad y OA: el código nuevo guarda
+el código de pedido y la OA en las columnas que crean. Con `wrangler d1 migrations apply` no hay problema:
 wrangler recuerda qué migraciones ya aplicó y no las repite.
 
 La base empieza vacía: al entrar al panel crearás primero los almacenes y
@@ -244,11 +245,14 @@ efectivos para él, y el pedido guarda esos valores finales.
 «Pedido» protegida con contraseña, archivo
 `TubQuim_{almacen}_{fecha}_{codigo}.xlsx` y columnas del antiguo:
 `Fecha solicitud | OB | Comprador | LM aux | Cód Prov | Proveedor |
-Suc/planta | Dir entr | Nº artículo | Descripción | Autorizar cant`,
-más una columna final **`Código pedido`** con el código único del
-pedido (las 11 originales quedan intactas y en el mismo orden; en
-pedidos antiguos sin código la celda va vacía y el archivo se llama
-como antes, `TubQuim_{almacen}_{fecha}.xlsx`),
+Suc/planta | Dir entr | Nº artículo | Descripción | Autorizar cant`.
+Solo esas 11 columnas (A-K): el código de pedido **no va en el Excel
+en ninguna columna** (va en el asunto y el cuerpo del correo y en el
+nombre del archivo; en pedidos antiguos sin código el archivo se
+llama como antes, `TubQuim_{almacen}_{fecha}.xlsx`). Así no choca
+con el Excel de respuesta del RPA P174, que escribe en la columna L
+«OA» el número de OA generado por línea y en la M «Resultado» si se
+creó («OK» o el error).
 con `Comprador=2668838`, `LM aux=00004014` (texto, con sus ceros),
 `Suc/planta=8040`, `Proveedor` vacío y la fecha como fecha de Excel
 con formato `yyyy-mm-dd`. La contraseña de la hoja es la del antiguo
@@ -259,7 +263,9 @@ Worker (si se pone vacía, la hoja va sin proteger).
 el pedido se envía un correo con el Excel adjunto, asunto «Pedido
 {codigo_pedido} · Almacén {almacen} - {descripcion}» y el cuerpo con
 el código de pedido, el resumen de líneas y la petición de que la
-confirmación indique ese código. Se guarda el `messageId` que
+confirmación indique ese código. El envío lleva `replyTo`
+(`EMAIL_REPLY_TO`, o el remitente por defecto) para que la respuesta
+del RPA vuelva al buzón de pedidos. Se guarda el `messageId` que
 devuelve Brevo (`email_message_id`) para poder asociar después los
 eventos de entrega o rebote del webhook. Variables del Worker:
 
@@ -269,6 +275,7 @@ eventos de entrega o rebote del webhook. Variables del Worker:
 | `EMAIL_FROM` | Variable | Correo remitente, verificado como remitente en Brevo. |
 | `EMAIL_FROM_NAME` | Variable | Nombre del remitente (por defecto «Petición de Materiales»). |
 | `EMAIL_TO` | Variable | Destinatario por defecto. Si no se pone, los pedidos van a `dvictoresg@mahou-sanmiguel.com`. |
+| `EMAIL_REPLY_TO` | Variable | Buzón al que deben volver las respuestas (la confirmación del RPA). Por defecto, el propio `EMAIL_FROM`. |
 | `EXCEL_PASSWORD` | Variable | Contraseña de protección de la hoja del Excel (opcional; vacía = sin protección). |
 
 El destinatario también se puede cambiar desde el panel (sección
@@ -280,8 +287,8 @@ guardadas (con el proveedor y el OB finales) y actualiza estado,
 fecha, `messageId` y motivo. Al almacén solo se le dice si el correo
 se envió o quedó pendiente, sin detalles técnicos.
 
-Para enviar de verdad solo falta: aplicar las migraciones `0004` y
-`0005`, crear la cuenta de Brevo, verificar el remitente
+Para enviar de verdad solo falta: aplicar las migraciones `0004`,
+`0005` y `0006`, crear la cuenta de Brevo, verificar el remitente
 `EMAIL_FROM` y guardar el secret `BREVO_API_KEY` en el Worker.
 
 ## Trazabilidad, estados y confirmación del RPA
@@ -294,8 +301,9 @@ unicidad la garantiza la tabla `pedido_codigos` (clave primaria en
 el código): si dos pedidos entran a la vez y colisionan, el Worker
 reintenta con el siguiente número. El código se muestra en la
 pantalla de éxito y en **Mis pedidos**, en el panel, en el asunto y
-el cuerpo del correo, en el nombre del Excel y en su última
-columna. Los pedidos anteriores a la migración `0005` no tienen
+el cuerpo del correo y en el nombre del archivo Excel (dentro del
+Excel no va, que conserva solo sus 11 columnas). Los pedidos
+anteriores a la migración `0005` no tienen
 código y la web muestra su grupo corto, como hasta ahora.
 
 **Estados visibles** (los mismos en la web del almacén y en el
@@ -338,11 +346,11 @@ encuentre el pedido, para que Brevo no reintente el aviso; sin
 `BREVO_WEBHOOK_TOKEN` configurado responde 503 y con token erróneo
 401.
 
-**Confirmación del RPA.** Cuando el correo de pedidos vaya a un RPA
+**Confirmación del RPA.** Cuando el correo de pedidos vaya al RPA
 de la compañía, este devolverá un correo de confirmación con el OK
 o las incidencias. La app ya guarda el resultado
 (`rpa_estado`, `rpa_detalle`, `rpa_at`) y lo muestra al almacén en
-**Mis pedidos** y en el panel. Hoy se puede registrar de dos formas:
+**Mis pedidos** y en el panel. Hoy se puede registrar de tres formas:
 
 - **A mano desde el panel**: botones **Marcar confirmado** y
   **Marcar incidencia** en cada pedido (con detalle opcional), para
@@ -353,19 +361,72 @@ o las incidencias. La app ya guarda el resultado
   `{ "codigo_pedido": "MSM-...", "resultado": "incidencia",
   "detalle": "..." }`. Sirve si el RPA o un sistema intermedio
   puede llamar por HTTP al terminar.
+- **Procesando el correo de respuesta**:
+  `POST /api/admin/rpa/procesar-correo` (solo admin) con
+  `{ "from": ..., "subject": ..., "body": ..., "adjuntos": [...] }`
+  analiza el correo del RPA P174 y aplica el resultado si localiza
+  el pedido por su código. Es el lector descrito justo debajo.
 
-Vías futuras para automatizarlo del todo, cuando se decida:
+**Respuesta del RPA P174** (`src/rpa-correo.js`). Formatos reales
+del automatismo «P174. OAs pedidos materiales operaciones de venta»
+(remitente `robot1@mahou-sanmiguel.com`, «Sistema RPA»):
 
-1. **El webhook anterior**, si el RPA o la plataforma que lo aloja
-   puede hacer una llamada HTTP al terminar cada orden (la opción
-   más limpia: el código de pedido va en el asunto y en el Excel).
-2. **Revisión automática de la bandeja de confirmaciones**: un
+- Asunto: «P174. OAs pedidos materiales operaciones de venta |
+  Res...» (se aceptan variantes con ese prefijo; también basta el
+  remitente para reconocerlo).
+- Éxito: «El automatismo de P174. OAs pedidos materiales
+  operaciones de venta ha finalizado de forma exitosa. Se adjunta
+  el fichero modificado tras el tratamiento de todas las líneas
+  con el resultado de la ejecución automática.»
+- Incidencias: «El automatismo P174. OAs pedidos materiales
+  operaciones de venta ha finalizado y se han encontrado un total
+  de N incidencia/s. Se adjunta el fichero modificado...».
+- Adjunto de respuesta, p. ej.
+  `22102026_112945_TubQuim_8021_2026-10-22_Respuesta.xlsx`
+  (fecha_hora_TubQuim_almacén_fecha_Respuesta.xlsx). Dentro, el RPA
+  escribe por línea la columna L **«OA»** (número de OA generado,
+  p. ej. `14131995`; puede repetirse en varias líneas y cambiar
+  según proveedor/OB) y la M **«Resultado»** («OK» o el error de
+  que no se ha creado). La OA es el dato que realmente interesa al
+  usuario: se guarda por línea (`oa`, `resultado_rpa`, migración
+  `0006`) y se muestra en **Mis pedidos** y en el panel.
+
+Cómo se localiza el pedido al procesar el correo: por el código
+`MSM-AAAAMMDD-AAAA-NNNN` si aparece en el asunto, el cuerpo o el
+nombre del adjunto (nuestro Excel saliente se llama
+`TubQuim_{almacen}_{fecha}_{codigo}.xlsx`, así que el adjunto de
+respuesta puede traerlo). Si no hay código pero el adjunto trae el
+almacén (patrón `TubQuim_AAAA_`), no se aplica nada a ciegas: el
+endpoint devuelve los pedidos recientes de ese almacén sin
+confirmación como candidatos para marcar el correcto a mano.
+
+Si además se pasan las filas del Excel de respuesta ya extraídas
+(`filas_respuesta: [{ "codigo_articulo": ..., "oa": ...,
+"resultado": ... }]`, columnas I, L y M del adjunto), se guarda la
+OA y el resultado en cada línea del pedido localizado y el
+veredicto sale de ellas: **confirmado** solo si todas las líneas
+están «OK» y con OA; **incidencia** si alguna no está OK, no tiene
+OA o no viene en la respuesta.
+
+Qué falta para automatizar la lectura de la bandeja: acceso al
+buzón que reciba las respuestas del RPA. El envío ya lleva
+`replyTo` al buzón de pedidos (`EMAIL_REPLY_TO` o `EMAIL_FROM`),
+pero la app hoy no puede leer ese buzón. Cuando se decida, las vías
+son:
+
+1. **Revisión automática de la bandeja de confirmaciones**: un
    proceso periódico que lea el buzón donde el RPA responde (Gmail
    API con OAuth de la cuenta de pedidos, o un buzón dedicado para
-   confirmaciones), busque el código `MSM-...` en el asunto o el
-   cuerpo, interprete si es OK o incidencia y llame a
-   `POST /api/rpa/confirmacion`. Hoy la app no tiene acceso a esa
-   bandeja, así que de momento el registro es manual o por webhook.
+   confirmaciones), abra el XLSX adjunto, extraiga de cada fila las
+   columnas I («Nº artículo»), L («OA») y M («Resultado») y llame a
+   `POST /api/admin/rpa/procesar-correo` con el correo y esas
+   `filas_respuesta` (o a `POST /api/rpa/confirmacion` si solo se
+   quiere el OK/incidencia). Reprocesar el mismo correo es seguro:
+   no duplica eventos.
+2. **El webhook HTTP**, si el RPA o la plataforma que lo aloja
+   puede hacer una llamada HTTP al terminar cada orden (la opción
+   más limpia: el código de pedido va en el asunto y en el nombre
+   del archivo).
 3. **Brevo inbound parsing** con dominio propio: si algún día la
    app tiene un dominio en Cloudflare/Brevo, las respuestas del RPA
    podrían llegar a una dirección de ese dominio y Brevo las
@@ -382,8 +443,9 @@ algo en esas listas; de momento no hay cron dentro del Worker.
 
 **Mis pedidos.** Con su sesión, cada almacén ve en la pestaña
 **Mis pedidos** solo sus pedidos, agrupados por código, con fecha,
-líneas, unidades, estado con su explicación y el detalle del RPA si
-lo hay; el botón **Ver detalle** despliega las líneas. Por API:
+líneas, unidades, estado con su explicación, la OA generada por el
+RPA cuando la hay y el detalle del RPA si lo hay; el botón **Ver
+detalle** despliega las líneas con su OA y resultado por línea. Por API:
 `GET /api/almacen/pedidos` y `GET /api/almacen/pedidos/:codigo`
 (404 si el código es de otro almacén).
 
@@ -446,7 +508,10 @@ siguiendo después el paso 6 contra la base local (`--local` en vez de
   reenvía el correo de un pedido,
   `GET /api/admin/pedidos/:grupo/excel` descarga su Excel,
   `POST /api/admin/pedidos/:grupo/rpa` marca a mano la respuesta del
-  RPA y `GET /api/admin/salud` da el informe de incidencias.
+  RPA, `POST /api/admin/rpa/procesar-correo` analiza un correo de
+  respuesta del RPA P174 (con `filas_respuesta` opcionales del Excel
+  adjunto) y aplica resultado y OA por línea si localiza el pedido,
+  y `GET /api/admin/salud` da el informe de incidencias.
 
 ## Límites del plan gratuito
 
