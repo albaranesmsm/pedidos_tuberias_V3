@@ -62,6 +62,8 @@ function crearDbFalsa() {
     intentos_almacen: [],
     disclaimers: [{ id: 1, texto: "Texto de aviso" }],
     pedidos: [],
+    pedido_codigos: [],
+    pedido_eventos: [],
     admins: [
       {
         email: "jefe@example.com", role: "superadmin", created_at: "2026-01-01T00:00:00.000Z",
@@ -76,6 +78,7 @@ function crearDbFalsa() {
     ],
   };
   let siguientePedidoId = 1;
+  let siguienteEventoId = 1;
 
   function ejecutar(sql, args) {
     const s = sql.replace(/\s+/g, " ").trim();
@@ -153,6 +156,60 @@ function crearDbFalsa() {
       const ultimo = tablas.disclaimers[tablas.disclaimers.length - 1];
       return { first: ultimo ? { id: ultimo.id } : null };
     }
+    if (s.startsWith("SELECT codigo_pedido FROM pedido_codigos WHERE")) {
+      const prefijo = String(args[0]).replace(/%$/, "");
+      return {
+        all: tablas.pedido_codigos
+          .filter((c) => c.codigo_pedido.startsWith(prefijo))
+          .map((c) => ({ codigo_pedido: c.codigo_pedido })),
+      };
+    }
+    if (s.startsWith("INSERT INTO pedido_codigos")) {
+      if (
+        tablas.pedido_codigos.some(
+          (c) => c.codigo_pedido === args[0] || c.grupo === args[1],
+        )
+      ) {
+        throw new Error("UNIQUE constraint failed: pedido_codigos.codigo_pedido");
+      }
+      tablas.pedido_codigos.push({
+        codigo_pedido: args[0], grupo: args[1], almacen: args[2],
+        created_at: args[3],
+      });
+      return { run: { meta: {} } };
+    }
+    if (s.startsWith("INSERT INTO pedido_eventos")) {
+      tablas.pedido_eventos.push({
+        id: siguienteEventoId++, codigo_pedido: args[0], grupo: args[1],
+        tipo: args[2], detalle: args[3], created_at: args[4],
+      });
+      return { run: { meta: {} } };
+    }
+    if (s.startsWith("SELECT * FROM pedidos WHERE almacen = ? AND codigo_pedido")) {
+      return {
+        all: tablas.pedidos.filter(
+          (p) => p.almacen === args[0] && p.codigo_pedido === args[1],
+        ),
+      };
+    }
+    if (s.startsWith("SELECT * FROM pedidos WHERE almacen")) {
+      return {
+        all: [...tablas.pedidos]
+          .filter((p) => p.almacen === args[0])
+          .reverse()
+          .slice(0, args[1]),
+      };
+    }
+    if (s.startsWith("SELECT * FROM pedidos WHERE codigo_pedido")) {
+      return {
+        all: tablas.pedidos.filter((p) => p.codigo_pedido === args[0]),
+      };
+    }
+    if (s.startsWith("SELECT * FROM pedidos WHERE email_message_id IN")) {
+      return {
+        all: tablas.pedidos.filter((p) => args.includes(p.email_message_id)),
+      };
+    }
     if (s.startsWith("SELECT * FROM pedidos WHERE grupo")) {
       return {
         all: tablas.pedidos.filter((p) => p.grupo === args[0]),
@@ -166,8 +223,11 @@ function crearDbFalsa() {
       tablas.pedidos.push({
         id, fecha: args[0], almacen: args[1], codigo_material: args[2],
         descripcion: args[3], proveedor: args[4], ob_value: args[5],
-        cantidad: args[6], grupo: args[7] ?? null, estado: "pendiente",
+        cantidad: args[6], grupo: args[7] ?? null,
+        codigo_pedido: args[8] ?? null, estado: "pendiente",
         email_enviado_at: null, email_error: null,
+        email_message_id: null, email_entregado_at: null,
+        rpa_estado: null, rpa_detalle: null, rpa_at: null,
       });
       return { run: { meta: { last_row_id: id } } };
     }
@@ -352,8 +412,8 @@ function crearEnv() {
   };
 }
 
-function peticion(ruta, { method = "GET", body, cookie, csrf = true } = {}) {
-  const headers = {};
+function peticion(ruta, { method = "GET", body, cookie, csrf = true, headers: extra } = {}) {
+  const headers = { ...(extra || {}) };
   if (body !== undefined) headers["Content-Type"] = "application/json";
   if (csrf && method !== "GET") {
     headers["X-Requested-With"] = "fetch";
@@ -1226,9 +1286,14 @@ test("pedido con correo configurado: se envía el Excel y queda enviado", async 
   assert.deepEqual(cuerpo.to, [{ email: "dvictoresg@mahou-sanmiguel.com" }]);
   assert.match(
     cuerpo.subject,
-    /Pedido de materiales almacén 8005 - Almacén especial/,
+    /^Pedido MSM-\d{8}-8005-0001 · Almacén 8005 - Almacén especial$/,
   );
-  assert.match(cuerpo.attachment[0].name, /^TubQuim_8005_\d{4}-\d{2}-\d{2}\.xlsx$/);
+  assert.match(cuerpo.textContent, /Código de pedido: MSM-\d{8}-8005-0001/);
+  assert.match(
+    cuerpo.attachment[0].name,
+    /^TubQuim_8005_\d{4}-\d{2}-\d{2}_MSM-\d{8}-8005-0001\.xlsx$/,
+  );
+  assert.equal(pedido.email_message_id, "<x@brevo>");
   const adjunto = Buffer.from(cuerpo.attachment[0].content, "base64");
   assert.deepEqual([...adjunto.slice(0, 2)], [0x50, 0x4b]); // ZIP/XLSX
   assert.ok(adjunto.includes(Buffer.from("564689")));
@@ -1379,7 +1444,7 @@ test("admin: destinatario configurable, reenvío y descarga del Excel", async ()
   assert.match(descarga.headers.get("Content-Type"), /spreadsheetml\.sheet/);
   assert.match(
     descarga.headers.get("Content-Disposition"),
-    /attachment; filename="TubQuim_8005_\d{4}-\d{2}-\d{2}\.xlsx"/,
+    /attachment; filename="TubQuim_8005_\d{4}-\d{2}-\d{2}_MSM-\d{8}-8005-0001\.xlsx"/,
   );
   const bytes = Buffer.from(await descarga.arrayBuffer());
   assert.deepEqual([...bytes.slice(0, 2)], [0x50, 0x4b]);
@@ -1416,4 +1481,350 @@ test("destinatario por defecto si no hay variable ni ajuste del panel", async ()
     email_to: "dvictoresg@mahou-sanmiguel.com",
     origen: "defecto",
   });
+});
+
+// ---------- Trazabilidad: código, webhook Brevo, RPA, mis pedidos, salud ----------
+
+async function crearPedido(env, cookie, codigo = "ABC123", cantidad = 10) {
+  const res = await handleRequest(
+    peticion("/api/orders", {
+      method: "POST",
+      cookie,
+      body: { lineas: [{ codigo, cantidad }] },
+    }),
+    env,
+  );
+  assert.equal(res.status, 201);
+  return res.json();
+}
+
+test("cada pedido recibe código MSM único con secuencia diaria por almacén", async () => {
+  const env = crearEnv(); // sin correo: quedan pendientes
+  const cookie1234 = await loginAlmacen(env, "1234");
+  const cookie8005 = await loginAlmacen(env, "8005");
+
+  const primero = await crearPedido(env, cookie1234);
+  const segundo = await crearPedido(env, cookie1234);
+  const otroAlmacen = await crearPedido(env, cookie8005, "1600051", 25);
+
+  assert.match(primero.codigo_pedido, /^MSM-\d{8}-1234-0001$/);
+  assert.match(segundo.codigo_pedido, /^MSM-\d{8}-1234-0002$/);
+  assert.match(otroAlmacen.codigo_pedido, /^MSM-\d{8}-8005-0001$/);
+  assert.equal(primero.estado_visible, "pendiente");
+  assert.equal(primero.estado_etiqueta, "Pendiente de envío");
+  assert.match(primero.mensaje, new RegExp(primero.codigo_pedido));
+
+  // El código queda en las líneas, en el registro de códigos y auditado.
+  assert.ok(
+    env.DB.tablas.pedidos
+      .filter((p) => p.grupo === primero.grupo)
+      .every((p) => p.codigo_pedido === primero.codigo_pedido),
+  );
+  assert.equal(env.DB.tablas.pedido_codigos.length, 3);
+  const tipos = env.DB.tablas.pedido_eventos
+    .filter((e) => e.codigo_pedido === primero.codigo_pedido)
+    .map((e) => e.tipo);
+  assert.deepEqual(tipos, ["creado", "correo_error"]);
+});
+
+test("webhook de Brevo: token, entrega, rebote, desconocido e ignorado", async () => {
+  const env = crearEnv();
+  env.BREVO_API_KEY = "clave-de-prueba";
+  env.EMAIL_FROM = "pedidos@example.com";
+  const cookie = await loginAlmacen(env, "1234");
+  let n = 0;
+  const creado = await conFetchSimulado(
+    async () =>
+      new Response(JSON.stringify({ messageId: `<msg-${++n}@brevo>` }), {
+        status: 201,
+      }),
+    () => crearPedido(env, cookie),
+  );
+  assert.equal(creado.estado, "enviado");
+  assert.equal(env.DB.tablas.pedidos[0].email_message_id, "<msg-1@brevo>");
+
+  const evento = {
+    event: "delivered",
+    "message-id": "<msg-1@brevo>",
+    email: "dvictoresg@mahou-sanmiguel.com",
+    ts_event: 1797000000,
+  };
+  // Sin token configurado: 503. Con token erróneo: 401.
+  let res = await handleRequest(
+    peticion("/api/brevo/webhook", { method: "POST", body: evento, csrf: false }),
+    env,
+  );
+  assert.equal(res.status, 503);
+  env.BREVO_WEBHOOK_TOKEN = "token-webhook-de-prueba";
+  res = await handleRequest(
+    peticion("/api/brevo/webhook", {
+      method: "POST", body: evento, csrf: false,
+      headers: { "X-Brevo-Token": "mal" },
+    }),
+    env,
+  );
+  assert.equal(res.status, 401);
+  assert.equal(env.DB.tablas.pedidos[0].estado, "enviado");
+
+  // Entrega confirmada (token en query, como se configura en Brevo).
+  res = await handleRequest(
+    peticion("/api/brevo/webhook?token=token-webhook-de-prueba", {
+      method: "POST", body: evento, csrf: false,
+    }),
+    env,
+  );
+  assert.equal(res.status, 200);
+  let datos = await res.json();
+  assert.equal(datos.resultados[0].asociado, true);
+  assert.equal(datos.resultados[0].estado_visible, "entregado");
+  assert.equal(env.DB.tablas.pedidos[0].estado, "entregado");
+  assert.ok(env.DB.tablas.pedidos[0].email_entregado_at);
+  assert.ok(
+    env.DB.tablas.pedido_eventos.some((e) => e.tipo === "correo_entregado"),
+  );
+
+  // Segundo pedido que rebota: incidencia de correo con motivo.
+  const rebotado = await conFetchSimulado(
+    async () =>
+      new Response(JSON.stringify({ messageId: "msg-2@brevo" }), { status: 201 }),
+    () => crearPedido(env, cookie),
+  );
+  res = await handleRequest(
+    peticion("/api/brevo/webhook", {
+      method: "POST", csrf: false,
+      headers: { "X-Brevo-Token": "token-webhook-de-prueba" },
+      body: {
+        event: "hard_bounce",
+        messageId: "<msg-2@brevo>", // variante de campo y con <...>
+        reason: "buzón inexistente",
+      },
+    }),
+    env,
+  );
+  assert.equal(res.status, 200);
+  datos = await res.json();
+  assert.equal(datos.resultados[0].codigo_pedido, rebotado.codigo_pedido);
+  const fila = env.DB.tablas.pedidos.find((p) => p.grupo === rebotado.grupo);
+  assert.equal(fila.estado, "incidencia_correo");
+  assert.match(fila.email_error, /rebote: hard_bounce - buzón inexistente/);
+  assert.ok(
+    env.DB.tablas.pedido_eventos.some((e) => e.tipo === "correo_rebotado"),
+  );
+
+  // Message-id desconocido: 200 igualmente y evento huérfano auditado.
+  res = await handleRequest(
+    peticion("/api/brevo/webhook", {
+      method: "POST", csrf: false,
+      headers: { Authorization: "Bearer token-webhook-de-prueba" },
+      body: { event: "delivered", "message-id": "<nadie@brevo>" },
+    }),
+    env,
+  );
+  assert.equal(res.status, 200);
+  datos = await res.json();
+  assert.equal(datos.resultados[0].asociado, false);
+  assert.ok(
+    env.DB.tablas.pedido_eventos.some(
+      (e) => e.grupo === null && /sin pedido asociado/.test(e.detalle),
+    ),
+  );
+
+  // Eventos que no cambian el estado se ignoran con 200.
+  res = await handleRequest(
+    peticion("/api/brevo/webhook", {
+      method: "POST", csrf: false,
+      headers: { "X-Brevo-Token": "token-webhook-de-prueba" },
+      body: { event: "opened", "message-id": "<msg-1@brevo>" },
+    }),
+    env,
+  );
+  assert.equal(res.status, 200);
+  datos = await res.json();
+  assert.equal(datos.resultados[0].procesado, false);
+});
+
+test("confirmación RPA por webhook y marcado manual desde el panel", async () => {
+  const env = crearEnv();
+  const cookie = await loginAlmacen(env, "1234");
+  const creado = await crearPedido(env, cookie);
+  const cuerpo = { codigo_pedido: creado.codigo_pedido, resultado: "ok" };
+
+  // Sin token configurado: 503; con token erróneo: 401.
+  let res = await handleRequest(
+    peticion("/api/rpa/confirmacion", { method: "POST", body: cuerpo, csrf: false }),
+    env,
+  );
+  assert.equal(res.status, 503);
+  env.RPA_WEBHOOK_TOKEN = "token-rpa-de-prueba";
+  res = await handleRequest(
+    peticion("/api/rpa/confirmacion", {
+      method: "POST", body: cuerpo, csrf: false,
+      headers: { "X-RPA-Token": "mal" },
+    }),
+    env,
+  );
+  assert.equal(res.status, 401);
+
+  // Resultado no válido y código desconocido.
+  res = await handleRequest(
+    peticion("/api/rpa/confirmacion", {
+      method: "POST", csrf: false,
+      headers: { "X-RPA-Token": "token-rpa-de-prueba" },
+      body: { codigo_pedido: creado.codigo_pedido, resultado: "quizá" },
+    }),
+    env,
+  );
+  assert.equal(res.status, 400);
+  res = await handleRequest(
+    peticion("/api/rpa/confirmacion", {
+      method: "POST", csrf: false,
+      headers: { "X-RPA-Token": "token-rpa-de-prueba" },
+      body: { codigo_pedido: "MSM-20261211-1234-9999", resultado: "ok" },
+    }),
+    env,
+  );
+  assert.equal(res.status, 404);
+
+  // Confirmación correcta.
+  res = await handleRequest(
+    peticion("/api/rpa/confirmacion", {
+      method: "POST", body: cuerpo, csrf: false,
+      headers: { "X-RPA-Token": "token-rpa-de-prueba" },
+    }),
+    env,
+  );
+  assert.equal(res.status, 200);
+  let datos = await res.json();
+  assert.equal(datos.rpa_estado, "confirmado");
+  assert.equal(datos.estado_visible, "confirmado_rpa");
+  assert.equal(env.DB.tablas.pedidos[0].rpa_estado, "confirmado");
+  assert.ok(env.DB.tablas.pedidos[0].rpa_at);
+  assert.ok(
+    env.DB.tablas.pedido_eventos.some((e) => e.tipo === "rpa_confirmado"),
+  );
+
+  // Marcado manual desde el panel: incidencia con detalle.
+  const cookieAdmin = await cookieSesion("admin@example.com");
+  res = await handleRequest(
+    peticion(`/api/admin/pedidos/${creado.grupo}/rpa`, {
+      method: "POST",
+      body: { resultado: "incidencia", detalle: "Sin stock en planta" },
+    }),
+    env,
+  );
+  assert.equal(res.status, 401); // sin sesión de admin
+  res = await handleRequest(
+    peticion(`/api/admin/pedidos/${creado.grupo}/rpa`, {
+      method: "POST",
+      cookie: cookieAdmin,
+      body: { resultado: "incidencia", detalle: "Sin stock en planta" },
+    }),
+    env,
+  );
+  assert.equal(res.status, 200);
+  datos = await res.json();
+  assert.equal(datos.estado_visible, "incidencia_rpa");
+  assert.equal(env.DB.tablas.pedidos[0].rpa_detalle, "Sin stock en planta");
+  assert.ok(
+    env.DB.tablas.pedido_eventos.some(
+      (e) => e.tipo === "rpa_incidencia" && /panel admin/.test(e.detalle),
+    ),
+  );
+});
+
+test("mis pedidos: solo los del almacén, con estado y detalle", async () => {
+  const env = crearEnv();
+  const cookie1234 = await loginAlmacen(env, "1234");
+  const cookie8005 = await loginAlmacen(env, "8005");
+  const mio = await crearPedido(env, cookie1234);
+  await crearPedido(env, cookie8005, "1600051", 25);
+
+  // Sin sesión: 401 en lista y detalle.
+  assert.equal(
+    (await handleRequest(peticion("/api/almacen/pedidos"), env)).status,
+    401,
+  );
+  assert.equal(
+    (
+      await handleRequest(
+        peticion(`/api/almacen/pedidos/${mio.codigo_pedido}`),
+        env,
+      )
+    ).status,
+    401,
+  );
+
+  const lista = await (
+    await handleRequest(peticion("/api/almacen/pedidos", { cookie: cookie1234 }), env)
+  ).json();
+  assert.equal(lista.pedidos.length, 1);
+  assert.equal(lista.pedidos[0].codigo_pedido, mio.codigo_pedido);
+  assert.equal(lista.pedidos[0].referencia, mio.codigo_pedido);
+  assert.equal(lista.pedidos[0].estado_visible, "pendiente");
+  assert.equal(lista.pedidos[0].total_lineas, 1);
+  assert.equal(lista.pedidos[0].total_unidades, 10);
+  assert.equal(lista.pedidos[0].lineas, undefined);
+
+  const detalle = await (
+    await handleRequest(
+      peticion(`/api/almacen/pedidos/${mio.codigo_pedido}`, { cookie: cookie1234 }),
+      env,
+    )
+  ).json();
+  assert.equal(detalle.pedido.lineas.length, 1);
+  assert.equal(detalle.pedido.lineas[0].codigo, "ABC123");
+
+  // El pedido de otro almacén no se ve: 404.
+  const ajeno = await handleRequest(
+    peticion(`/api/almacen/pedidos/${mio.codigo_pedido}`, { cookie: cookie8005 }),
+    env,
+  );
+  assert.equal(ajeno.status, 404);
+});
+
+test("salud admin: contadores de incidencias y sin confirmación 48 h", async () => {
+  const env = crearEnv();
+  const hace = (horas) => new Date(Date.now() - horas * 3600 * 1000).toISOString();
+  let id = 0;
+  const fila = (extra) => ({
+    id: ++id, grupo: `grupo-${id}`, codigo_pedido: `MSM-20261211-1234-000${id}`,
+    almacen: "1234", fecha: hace(72), codigo_material: "ABC123",
+    descripcion: "Tubo", proveedor: "P", ob_value: "OB", cantidad: 10,
+    estado: "pendiente", email_enviado_at: null, email_error: null,
+    email_message_id: null, email_entregado_at: null,
+    rpa_estado: null, rpa_detalle: null, rpa_at: null, ...extra,
+  });
+  env.DB.tablas.pedidos.push(
+    fila({ email_error: "sin_configurar" }), // pendiente con error
+    fila({ estado: "incidencia_correo", email_error: "rebote: hard_bounce" }),
+    fila({ estado: "entregado", email_enviado_at: hace(72),
+           email_entregado_at: hace(71), rpa_estado: "incidencia",
+           rpa_detalle: "Sin stock", rpa_at: hace(70) }),
+    fila({ estado: "enviado", email_enviado_at: hace(72) }), // sin confirmar +48 h
+    fila({ estado: "entregado", email_enviado_at: hace(2),
+           email_entregado_at: hace(1) }), // reciente: no cuenta
+    fila({ estado: "entregado", email_enviado_at: hace(72),
+           email_entregado_at: hace(71), rpa_estado: "confirmado",
+           rpa_at: hace(70) }), // confirmado: no cuenta
+  );
+
+  assert.equal(
+    (await handleRequest(peticion("/api/admin/salud"), env)).status,
+    401,
+  );
+  const cookieAdmin = await cookieSesion("admin@example.com");
+  const salud = await (
+    await handleRequest(peticion("/api/admin/salud", { cookie: cookieAdmin }), env)
+  ).json();
+  assert.deepEqual(salud.resumen, {
+    pendientes_sin_enviar: 1,
+    con_error_correo: 1,
+    rebotados: 1,
+    incidencias_rpa: 1,
+    sin_confirmacion_48h: 1,
+  });
+  assert.equal(salud.pedidos.rebotados[0].estado_visible, "incidencia_correo");
+  assert.equal(salud.pedidos.sin_confirmacion_48h[0].codigo_pedido,
+    "MSM-20261211-1234-0004");
+  assert.ok(salud.generado_at);
 });
