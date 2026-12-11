@@ -185,7 +185,8 @@ export function publicPage(appName) {
 
 <section id="exito" class="oculto">
   <div class="exito"><strong>Pedido registrado.</strong>
-    <span id="exito-almacen"></span></div>
+    <span id="exito-almacen"></span><br>
+    <span id="exito-correo"></span></div>
   <div class="tabla"><table id="tabla-exito"></table></div>
   <button id="otro-pedido" type="button">Hacer otro pedido</button>
 </section>
@@ -395,6 +396,7 @@ document.getElementById("confirmar").addEventListener("click", async function ()
     });
     document.getElementById("exito-almacen").textContent =
       "Almacén " + datos.almacen + " - " + datos.descripcion + ".";
+    document.getElementById("exito-correo").textContent = datos.mensaje || "";
     document.getElementById("tabla-exito").innerHTML =
       "<tr><th>Artículo</th><th>Descripción</th><th>Cantidad</th></tr>" +
       datos.lineas.map(function (l) {
@@ -468,8 +470,24 @@ export function adminPage(appName, { googleEnabled = false } = {}) {
 <div id="panel" class="oculto">
   <section>
     <h2>Pedidos</h2>
+    <p>Al confirmarse, cada pedido se envía por correo con su Excel
+       adjunto y queda como <strong>enviado</strong>. Si el correo no
+       está configurado o el envío falla, queda como
+       <strong>pendiente</strong> y se puede reenviar desde aquí.</p>
     <a class="boton secundario" href="/api/admin/orders.csv">Descargar pedidos (CSV)</a>
     <div class="tabla"><table id="tabla-pedidos"></table></div>
+  </section>
+
+  <section>
+    <h2>Correo de pedidos</h2>
+    <p>Dirección a la que se envía el correo con el Excel de cada pedido
+       confirmado. La que guardes aquí manda sobre la variable
+       <code>EMAIL_TO</code> del Worker.</p>
+    <form id="form-correo-destinatario">
+      <label for="cd-email">Correo destinatario</label>
+      <input id="cd-email" type="email" required>
+      <button type="submit">Guardar destinatario</button>
+    </form>
   </section>
 
   <section>
@@ -595,12 +613,14 @@ async function cargarPanel() {
     api("/api/admin/pedidos"),
     api("/api/admin/materiales"),
     api("/api/admin/almacenes"),
-    api("/api/admin/disclaimer")
+    api("/api/admin/disclaimer"),
+    api("/api/admin/correo-destinatario")
   ]);
   pintarPedidos(datos[0].pedidos);
   materiales = datos[1].materiales;
   almacenes = datos[2].almacenes;
   document.getElementById("d-texto").value = datos[3].disclaimer || "";
+  document.getElementById("cd-email").value = datos[4].email_to || "";
   pintarMateriales();
   pintarAlmacenes();
   pintarChecksMaterial([]);
@@ -613,16 +633,36 @@ async function cargarPanel() {
 
 function pintarPedidos(pedidos) {
   var html = "<tr><th>Nº</th><th>Pedido</th><th>Fecha</th><th>Almacén</th><th>Material</th>" +
-    "<th>Descripción</th><th>Proveedor</th><th>OB</th><th>Cantidad</th><th>Estado</th></tr>";
+    "<th>Descripción</th><th>Proveedor</th><th>OB</th><th>Cantidad</th><th>Estado</th><th></th></tr>";
+  var gruposVistos = {};
   html += pedidos.map(function (p) {
     var grupo = p.grupo
       ? '<span title="' + esc(p.grupo) + '">' + esc(String(p.grupo).slice(0, 8)) + "</span>"
       : "—";
+    var estado = esc(p.estado);
+    if (p.estado === "enviado" && p.email_enviado_at) {
+      estado += "<br><small>" +
+        esc(String(p.email_enviado_at).replace("T", " ").slice(0, 16)) + "</small>";
+    } else if (p.email_error) {
+      estado += '<br><span class="etiqueta-restringido" title="' + esc(p.email_error) +
+        '">correo sin enviar</span>';
+    }
+    // Las acciones son por pedido (grupo): solo en su primera línea.
+    var acciones = "";
+    if (p.grupo && !gruposVistos[p.grupo]) {
+      gruposVistos[p.grupo] = true;
+      acciones =
+        '<a class="boton secundario pequeno" href="/api/admin/pedidos/' +
+        encodeURIComponent(p.grupo) + '/excel">Descargar Excel</a> ' +
+        '<button type="button" class="secundario pequeno" data-reenviar-pedido="' +
+        esc(p.grupo) + '">Reenviar correo</button>';
+    }
     return "<tr><td>" + esc(p.id) + "</td><td>" + grupo + "</td><td>" +
       esc(String(p.fecha).replace("T", " ").slice(0, 16)) +
       "</td><td>" + esc(p.almacen) + "</td><td>" + esc(p.codigo_material) + "</td><td>" +
       esc(p.descripcion) + "</td><td>" + esc(p.proveedor) + "</td><td>" + esc(p.ob_value) +
-      "</td><td>" + esc(p.cantidad) + "</td><td>" + esc(p.estado) + "</td></tr>";
+      "</td><td>" + esc(p.cantidad) + "</td><td>" + estado +
+      '</td><td class="acciones">' + acciones + "</td></tr>";
   }).join("");
   document.getElementById("tabla-pedidos").innerHTML =
     pedidos.length ? html : "<tr><td>Todavía no hay pedidos.</td></tr>";
@@ -834,6 +874,17 @@ document.getElementById("form-almacen-password").addEventListener("submit", asyn
   } catch (err) { fallo(err); }
 });
 
+document.getElementById("form-correo-destinatario").addEventListener("submit", async function (ev) {
+  ev.preventDefault();
+  try {
+    var datos = await api("/api/admin/correo-destinatario", {
+      method: "POST",
+      body: JSON.stringify({ email_to: document.getElementById("cd-email").value })
+    });
+    aviso("Los pedidos se enviarán a " + datos.email_to + ".");
+  } catch (err) { fallo(err); }
+});
+
 document.getElementById("form-admin").addEventListener("submit", async function (ev) {
   ev.preventDefault();
   try {
@@ -880,7 +931,16 @@ document.getElementById("form-login").addEventListener("submit", async function 
 document.getElementById("panel").addEventListener("click", async function (ev) {
   var t = ev.target;
   try {
-    if (t.dataset.editarMaterial) {
+    if (t.dataset.reenviarPedido) {
+      t.disabled = true;
+      var reenvio = await api(
+        "/api/admin/pedidos/" + encodeURIComponent(t.dataset.reenviarPedido) + "/reenviar",
+        { method: "POST", body: "{}" }
+      );
+      if (reenvio.correo_enviado) aviso(reenvio.mensaje);
+      else mostrarErrores(divMensaje, [reenvio.mensaje]);
+      await cargarPanel();
+    } else if (t.dataset.editarMaterial) {
       var m = materiales.find(function (x) { return x.codigo === t.dataset.editarMaterial; });
       if (!m) return;
       document.getElementById("m-codigo").value = m.codigo;
