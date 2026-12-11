@@ -111,6 +111,12 @@ test("la página pública tiene pestañas, mis pedidos y código en el éxito", 
   assert.match(html, /estado estado-azul">Enviado</);
   assert.match(html, /estado estado-verde">Confirmado</);
   assert.match(html, /estado estado-rojo">Incidencia</);
+  // La OA del RPA se enseña en la tarjeta y en el detalle por línea.
+  assert.match(html, /p\.oas/);
+  assert.match(html, /<strong>OA: /);
+  assert.match(html, /<th>OA<\/th><th>Resultado<\/th>/);
+  assert.match(html, /l\.oa/);
+  assert.match(html, /l\.resultado_rpa/);
 });
 
 test("el panel muestra salud, código de pedido y botones RPA", () => {
@@ -126,4 +132,9 @@ test("el panel muestra salud, código de pedido y botones RPA", () => {
   assert.match(html, />Marcar incidencia<\/button>/);
   assert.match(html, /\/rpa"/);
   assert.match(html, /etiquetaEstado\(p\)/);
+  // OA y resultado del RPA por línea en la tabla de pedidos.
+  assert.match(html, /<th>OA<\/th>/);
+  assert.match(html, /<th>Resultado<\/th>/);
+  assert.match(html, /p\.oa/);
+  assert.match(html, /p\.resultado_rpa/);
 });
