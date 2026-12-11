@@ -82,6 +82,11 @@ test("envío correcto: llama a Brevo con adjunto base64 y destinatario por defec
     name: "Petición de Materiales",
   });
   assert.deepEqual(cuerpo.to, [{ email: "dvictoresg@mahou-sanmiguel.com" }]);
+  // Sin EMAIL_REPLY_TO, la respuesta del RPA vuelve al remitente.
+  assert.deepEqual(cuerpo.replyTo, {
+    email: "pedidos@example.com",
+    name: "Petición de Materiales",
+  });
   assert.match(cuerpo.subject, /Pedido MSM-20261211-8005-0001 · Almacén 8005/);
   assert.match(cuerpo.textContent, /PYTHON A2 Inund 2 P/);
   assert.equal(cuerpo.attachment.length, 1);
@@ -113,6 +118,22 @@ test("EMAIL_TO y el destinatario del pedido mandan sobre el defecto", async () =
     fetchFn,
   );
   assert.deepEqual(destinos, ["variable@example.com", "panel@example.com"]);
+});
+
+test("EMAIL_REPLY_TO manda como replyTo para la respuesta del RPA", async () => {
+  let cuerpo;
+  const fetchFn = async (url, opciones) => {
+    cuerpo = JSON.parse(opciones.body);
+    return new Response("{}", { status: 201 });
+  };
+  const env = {
+    BREVO_API_KEY: "clave-de-prueba",
+    EMAIL_FROM: "pedidos@example.com",
+    EMAIL_REPLY_TO: "respuestas-rpa@example.com",
+  };
+  await enviarCorreoPedido(env, PEDIDO, EXCEL, NOMBRE, fetchFn);
+  assert.equal(cuerpo.replyTo.email, "respuestas-rpa@example.com");
+  assert.equal(cuerpo.sender.email, "pedidos@example.com");
 });
 
 test("error HTTP de Brevo y error de red no lanzan", async () => {
