@@ -212,6 +212,9 @@ test("abrir incidencia desde Mis pedidos con contacto obligatorio", async () => 
   assert.match(html, /\/incidencias"/);
   assert.match(html, /contacto_email: contactoEmail/);
   assert.match(html, /contacto_telefono: contactoTelefono/);
+  // La regex del correo debe llegar escapada al navegador: sin escapar,
+  // \s se convierte en «s» y rechaza correos válidos con esa letra.
+  assert.ok(html.includes(String.raw`/^[^\s@]+@[^\s@]+\.[^\s@]+$/`));
 });
 
 test("el panel lista incidencias con contacto y configura su correo", () => {
