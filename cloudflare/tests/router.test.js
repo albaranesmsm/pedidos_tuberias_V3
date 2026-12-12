@@ -620,7 +620,9 @@ test("GET /api/catalog exige sesión y solo trae lo permitido para ese almacén"
     datos.materiales.map((m) => m.codigo),
     ["ABC123", "DEF456", "1600051"],
   );
-  assert.equal(datos.materiales[0].ob, "OB-1");
+  // Sin proveedor ni OB: datos internos que el almacén no ve.
+  assert.equal(datos.materiales[0].proveedor, undefined);
+  assert.equal(datos.materiales[0].ob, undefined);
   assert.equal(datos.materiales[0].multiplo, 5);
   assert.equal(datos.disclaimer, "Texto de aviso");
   // Ya no se expone la lista de almacenes.
@@ -1245,33 +1247,19 @@ async function conFetchSimulado(fetchFn, fn) {
   }
 }
 
-test("el catálogo muestra proveedor/OB efectivos según el almacén", async () => {
+test("el catálogo no expone proveedor ni OB al almacén", async () => {
   const env = crearEnv();
-
-  const cookieEspecial = await loginAlmacen(env, "8005");
-  const especial = await (
-    await handleRequest(peticion("/api/catalog", { cookie: cookieEspecial }), env)
-  ).json();
-  const porCodigo = Object.fromEntries(
-    especial.materiales.map((m) => [m.codigo, m]),
-  );
-  // Con cambio en almacén especial: proveedor y OB especiales.
-  assert.equal(porCodigo["1600051"].proveedor, "564689");
-  assert.equal(porCodigo["1600051"].ob, "14002291");
-  // Sin cambio: se queda como está.
-  assert.equal(porCodigo["1600043"].proveedor, "13161");
-  assert.equal(porCodigo["1600043"].ob, "14001931");
-  // Químico de otro proveedor: no cambia.
-  assert.equal(porCodigo["0400153"].proveedor, "10381");
-  assert.equal(porCodigo["0400153"].ob, "31005896");
-
-  const cookieNormal = await loginAlmacen(env, "1234");
-  const normal = await (
-    await handleRequest(peticion("/api/catalog", { cookie: cookieNormal }), env)
-  ).json();
-  const articulo = normal.materiales.find((m) => m.codigo === "1600051");
-  assert.equal(articulo.proveedor, "13161");
-  assert.equal(articulo.ob, "14001931");
+  for (const almacen of ["8005", "1234"]) {
+    const cookie = await loginAlmacen(env, almacen);
+    const datos = await (
+      await handleRequest(peticion("/api/catalog", { cookie }), env)
+    ).json();
+    for (const m of datos.materiales) {
+      assert.equal(m.proveedor, undefined);
+      assert.equal(m.ob, undefined);
+      assert.equal(m.ob_value, undefined);
+    }
+  }
 });
 
 test("pedido sin correo configurado: pendiente con motivo y valores finales guardados", async () => {
