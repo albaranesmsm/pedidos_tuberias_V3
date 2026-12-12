@@ -628,20 +628,14 @@ async function handleCatalog(request, env) {
   ]);
   return json({
     almacen: { codigo: almacen.codigo, descripcion: almacen.descripcion },
-    // Proveedor y OB efectivos para este almacén (reglas del antiguo
-    // app.py), que son los que llevará el pedido si se confirma.
-    materiales: materiales.map((m) => {
-      const finales = proveedorObFinales(m, almacen.codigo);
-      return {
-        codigo: m.codigo,
-        descripcion: m.descripcion,
-        proveedor: finales.proveedor,
-        ob: finales.ob,
-        ob_value: finales.ob,
-        multiplo: m.multiplo,
-        maximo: m.maximo,
-      };
-    }),
+    // Sin proveedor ni OB: son datos internos que el usuario del
+    // almacén no debe ver; se aplican al confirmar el pedido.
+    materiales: materiales.map((m) => ({
+      codigo: m.codigo,
+      descripcion: m.descripcion,
+      multiplo: m.multiplo,
+      maximo: m.maximo,
+    })),
     disclaimer,
   });
 }
@@ -875,8 +869,11 @@ async function handleMiPedido(request, env, codigoRaw) {
     .all();
   if (!results.length) return erroresJson(["Pedido inexistente."], 404);
   const abiertas = await incidenciasAbiertasAlmacen(env, almacen.codigo);
+  const pedido = agruparPedidos(results)[0];
+  // Sin proveedor ni OB en la vista del almacén: datos internos.
+  pedido.lineas = pedido.lineas.map(({ proveedor, ob, ...linea }) => linea);
   return json({
-    pedido: conIncidenciasAbiertas(agruparPedidos(results)[0], abiertas),
+    pedido: conIncidenciasAbiertas(pedido, abiertas),
   });
 }
 
