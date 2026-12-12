@@ -525,11 +525,10 @@ document.getElementById("lista-mis-pedidos").addEventListener("click", async fun
   try {
     var datos = await api("/api/almacen/pedidos/" + encodeURIComponent(codigo));
     destino.innerHTML = '<div class="tabla"><table>' +
-      "<tr><th>Artículo</th><th>Descripción</th><th>Proveedor</th><th>OB</th>" +
+      "<tr><th>Artículo</th><th>Descripción</th>" +
       "<th>Cantidad</th><th>OA</th><th>Resultado</th></tr>" +
       datos.pedido.lineas.map(function (l) {
         return "<tr><td>" + esc(l.codigo) + "</td><td>" + esc(l.descripcion) +
-          "</td><td>" + esc(l.proveedor) + "</td><td>" + esc(l.ob) +
           "</td><td>" + esc(l.cantidad) + "</td><td>" +
           esc(l.oa || "—") + "</td><td>" + esc(l.resultado_rpa || "—") +
           "</td></tr>";
@@ -579,9 +578,7 @@ function pintarArticulos() {
     return '<div class="articulo' + (cantidad > 0 ? " seleccionado" : "") +
       '" data-articulo="' + esc(m.codigo) + '">' +
       '<div class="datos"><div class="descripcion">' + esc(m.descripcion) + "</div>" +
-      '<div class="detalle">Ref: ' + esc(m.codigo) +
-      " · Proveedor: " + esc(m.proveedor) +
-      (m.ob ? " · OB: " + esc(m.ob) : "") + "<br>" +
+      '<div class="detalle">Ref: ' + esc(m.codigo) + "<br>" +
       "En múltiplos de " + esc(m.multiplo) + ", máximo " + esc(m.maximo) +
       "</div></div>" +
       '<div class="cantidad-control">' +
@@ -929,7 +926,7 @@ document.getElementById("form-incidencia").addEventListener("submit", async func
   }
   var contactoEmail = document.getElementById("incidencia-email").value.trim();
   var contactoTelefono = document.getElementById("incidencia-telefono").value.trim();
-  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(contactoEmail)) {
+  if (!/^[^\\s@]+@[^\\s@]+\\.[^\\s@]+$/.test(contactoEmail)) {
     mostrarErrores(divIncidencia, ["Escribe un correo de contacto válido."]);
     return;
   }
